@@ -8,6 +8,7 @@ This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/
 > This project does not include any game assets. You must provide the files from your own legally acquired copy of the game to install or build.
 
 ## Installation
+The latest version of [TheDarkness-XEXRecomp](https://github.com/vini1264/TheDarkness-XEXRecomp/releases) can be found in the Releases page.
 
 - Put your game files in the `assets` folder. This can be the disc image (`.iso`), or the extracted files (`default.xex` with the game's folders beside it).
 - Optional: put the Title Update #1 package (`TU_1A581VE_0000004000000.0000000000081`) and the DLC packages in the `assets` folder too.
