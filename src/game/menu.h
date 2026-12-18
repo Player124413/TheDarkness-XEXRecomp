@@ -1,0 +1,14 @@
+#pragma once
+
+#include <cstdint>
+
+#include "core/input.h"
+
+namespace menu {
+
+bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result);
+void Ui(double fps);
+void Pad(int port, input::Pad& pad);
+bool Open();
+
+}
