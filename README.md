@@ -14,6 +14,9 @@ This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/
 - Run `Darkness.exe`. The first start compiles the game's code for your PC. It only happens once, and again when a Title Update is added or removed.
 - Settings can be changed in the game (**Options > Recomp Settings**) or in the **F10** overlay menu.
 
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/f06e2775-3303-4b42-b1db-03ca6ce04a5c" />
+
+
 ## Features
 
 ### Display
