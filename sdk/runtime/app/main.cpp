@@ -241,10 +241,10 @@ uint32_t RefreshRate() {
 void Pace() {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
-    static thread_local bool raised = (kernel::RaiseFrameThread(), true);  // the title's presenting thread
-    (void)raised;
     uint32_t cap = Get().fps_cap;
     if (cap == kFpsCapRefresh) cap = RefreshRate();
+    // the usual margin under a variable refresh rate's top: rate - rate^2 / 3600, 138 at 144 Hz, 157 at 165 Hz
+    if (cap == kFpsCapVrr) cap = RefreshRate() - RefreshRate() * RefreshRate() / 3600;
     auto now = clock::now();
     if (!cap) {
         next = now;

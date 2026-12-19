@@ -29,6 +29,7 @@
 #include "gpu/recipes.h"
 #include "xdk/shader_files.h"
 #include "gpu/xenos_format.h"
+#include "kernel/kernel.h"
 #include "kernel/memory.h"
 #include "xdk/hle.h"
 #include "xdk/layout.h"
@@ -1674,6 +1675,8 @@ HLE_FUNC(D3DDevice_SetGammaRamp) {
 
 // (device, front buffer texture, parameters)
 HLE_FUNC(D3DDevice_Swap) {
+    static thread_local bool raised = (kernel::RaiseFrameThread(), true);  // the title's presenting thread
+    (void)raised;
     app::WaitWhileUnfocused();
     app::SplashFirstFrame();
     app::HandoverSwap();
@@ -1689,7 +1692,6 @@ HLE_FUNC(D3DDevice_Swap) {
             Backend()->Present(front);
         }
     }
-    app::Pace();
     return 0;
 }
 

@@ -65,8 +65,8 @@ std::vector<app::Mode> ResolutionChoices() {
     for (const app::Mode& m : app::Resolutions()) list.push_back(m);
     return list;
 }
-constexpr uint32_t kCaps[] = {30, 60, 120, 144, app::kFpsCapRefresh, 0};
-constexpr const char* kCapNames[] = {"30", "60", "120", "144", "Monitor rate", "Unlimited"};
+constexpr uint32_t kCaps[] = {30, 60, 120, 144, app::kFpsCapRefresh, app::kFpsCapVrr, 0};
+constexpr const char* kCapNames[] = {"30", "60", "120", "144", "Monitor rate", "VRR (G-Sync)", "Unlimited"};
 constexpr uint32_t kPercents[] = {100, 150, 200, 250, 300, 400};  // under 100 the title's own size (RenderScale)
 constexpr uint32_t kMsaa[] = {0, 2, 4, 8};
 constexpr uint32_t kAniso[] = {0, 2, 4, 8, 16};

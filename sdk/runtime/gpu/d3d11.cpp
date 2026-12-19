@@ -2476,6 +2476,8 @@ void D3D11Backend::ShowFrame(const xenos::TextureFetch& t) {
     }
     if (g_screenshot.exchange(false)) SaveSwap();
     RenderUi();
+    app::Pace();  // the fps cap, here at the host's present as an overlay's limiter: from the title's Swap, each frame's
+    // render time on this thread came between, and the frames reached the screen 12.6 to 20.7 ms apart at a cap of 60
     bool vsync = app::Get().vsync;
     HRESULT hr = swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
     if (FAILED(hr) && !std::exchange(present_failed_, true)) {

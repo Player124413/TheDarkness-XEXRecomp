@@ -170,8 +170,9 @@ bool RuntimeSettings() {
         }
         ImGui::SetItemTooltip("Desktop is the monitor's own; the others are the sizes it has display modes for");
         changed |= ImGui::Checkbox("VSync", &s.vsync);
-        static const uint32_t kCaps[] = {30, 60, 120, 144, app::kFpsCapRefresh, 0};
-        static const char* const kCapNames[] = {"30", "60", "120", "144", "Monitor refresh rate", "Unlimited"};
+        static const uint32_t kCaps[] = {30, 60, 120, 144, app::kFpsCapRefresh, app::kFpsCapVrr, 0};
+        static const char* const kCapNames[] = {"30", "60", "120", "144", "Monitor refresh rate",
+                                                "Under monitor refresh rate (G-Sync, FreeSync)", "Unlimited"};
         changed |= ValueCombo("Frame rate limit", s.fps_cap, kCaps, kCapNames, true);
     }
 

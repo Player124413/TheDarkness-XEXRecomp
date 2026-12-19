@@ -232,7 +232,6 @@ struct Shown {
     D3D12_RESOURCE_STATES* state;
     float shift = 0;  // DrawConstants::resolve_shift of a resolve, else 0
     bool planar = false;  // a 2D resolve
-    float scale = 1;      // its host texels per title texel
 };
 
 // a stage's textures that are resolves and their shift (DrawConstants::resolved_ps)
@@ -2656,7 +2655,7 @@ Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetc
         float shift = r.faces > 1 || r.half_centres ? 0 : (r.scale - 1) / 2;
         // one held at 1 under a bigger scale reads as any title sized texture does (TitleTexel)
         bool title = r.scale == 1 && scale_ != 1;
-        return {r.res.Get(), &r.state, shift, r.faces == 1 && !title, r.scale};
+        return {r.res.Get(), &r.state, shift, r.faces == 1 && !title};
     }
     Texture* tex = FrameTexture(fetch, t);
     if (tex && tex->swap) tex = tex->swap;
@@ -4237,6 +4236,8 @@ void D3D12Backend::ShowFrame(const xenos::TextureFetch& t) {
     RenderUi();
     Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_PRESENT);
     Submit(false);
+    app::Pace();  // the fps cap, here at the host's present as an overlay's limiter: from the title's Swap, each frame's
+    // render time on this thread came between, and the frames reached the screen 12.6 to 20.7 ms apart at a cap of 60
     bool vsync = app::Get().vsync;
     HRESULT hr = swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
     if (FAILED(hr) && !std::exchange(present_failed_, true)) {

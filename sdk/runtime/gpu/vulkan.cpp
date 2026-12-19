@@ -4450,6 +4450,8 @@ void VulkanBackend::ShowFrame(const xenos::TextureFetch& t) {
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &index;
+    app::Pace();  // the fps cap, here at the host's present as an overlay's limiter: from the title's Swap, each frame's
+    // render time on this thread came between, and the frames reached the screen 12.6 to 20.7 ms apart at a cap of 60
     VkResult r = vkQueuePresentKHR(queue_, &pi);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) swap_stale_ = true;
     if (r == VK_ERROR_DEVICE_LOST && !lost_.exchange(true)) LOGE("Vulkan: present lost the GPU");

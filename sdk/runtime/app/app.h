@@ -21,6 +21,9 @@ inline const char* RendererName(Renderer r) {
 }
 Renderer DefaultRenderer();  // Vulkan on Wine and Proton, Direct3D 12 where it runs, else Direct3D 11
 inline constexpr uint32_t kFpsCapRefresh = 1;  // fps_cap: the monitor's refresh rate
+// fps_cap: a little under the refresh rate, for G-Sync and FreeSync: a cap at the refresh rate itself meets it now and
+// then, VSync takes over for those frames and they stutter (a player's hitches went with G-Sync off)
+inline constexpr uint32_t kFpsCapVrr = 2;
 inline constexpr int kPorts = 4;
 // the console's language ids, as XGetLanguage returns them
 enum Language : uint32_t {
@@ -39,7 +42,7 @@ struct Settings {
     uint32_t monitor = 0;            // the Windows display number (DISPLAY1...) shown on, 0 or one not there the primary
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
-    uint32_t fps_cap = kFpsCapRefresh;  // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
+    uint32_t fps_cap = kFpsCapRefresh;  // 0 unlimited, kFpsCapRefresh the monitor's refresh rate, kFpsCapVrr under it
     bool vsync = true;
     Renderer renderer = DefaultRenderer();  // one that fails to start, or loses the GPU, gives way to the others
     uint32_t aniso = 0;              // forced on every texture in place of the game's, 0 off
@@ -190,7 +193,7 @@ struct GameInfo {
 };
 extern const GameInfo kGame;
 
-// sleeps out the rest of the frame for the fps cap
+// sleeps out the rest of the frame for the fps cap: the renderer's thread, right before it presents
 void Pace();
 // each Swap: waits while the window is in the background or minimized, with the guest's clocks and sound stopped
 void WaitWhileUnfocused();
