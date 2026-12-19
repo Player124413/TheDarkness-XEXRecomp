@@ -316,19 +316,68 @@ float2 TitleTexel(float2 uv, float2 size) {
     return one ? uv + dx * d.x + dy * d.y : uv;
 }
 )";
-// an upscaled resolve read into a smaller target: a tap blends the console texels around it, so it averages a 3 title
-// texel box over every host texel there, and blurs and glows built from it keep their width at any scale
-const char* kWideTap = R"(float4 WideTap(Texture2D<float4> t, SamplerState s, float2 uv, float2 size) {
-    // under 1.5 texels a pixel the pass reads 1:1, only its fetch is bigger than the target
-    float2 foot = max(abs(ddx_fine(uv)), abs(ddy_fine(uv))) * size;
-    if (max(foot.x, foot.y) < 1.5) return t.SampleLevel(s, uv, 0);
-    int n = (int)ceil(1.5 * g_wide_scale);
-    float2 gap = 3 * g_wide_scale / (n * size);
-    float4 c = 0;
-    for (int y = 0; y < n; y++) {
-        for (int x = 0; x < n; x++) c += t.SampleLevel(s, uv + gap * (float2(x, y) - (n - 1) * 0.5), 0);
+// unused, no backend sets DrawConstants::wide_ps: with the glows' resolves held at 1 (HeldResolve) The Darkness's
+// menu lights showed no lines without it, and it cost 10 to 20% of the frames at 4K.
+// an upscaled resolve read by a linear tap that isn't a 1:1 copy reads as the console's tap does: a blend of the two
+// title texels around it on each axis, each title texel the average of its s host texels. A downsample's few taps and a
+// blur's taps between texels otherwise kept thin slices of the host texels, and The Darkness's glows, blurred from
+// those, fell into lines; a wider average than the console's reached past the rect its blurs clamp their taps to, and
+// striped the glows by its edges. An axis read exactly 1:1 at host texel centres reads as it is: a radial streak's taps
+// move a little less than a texel a pixel and cross texel centres row by row, so only an exact 1:1 counts. So does an
+// axis a shader's only read of the texture takes about 1:1 (the menu's copy of the scene, a little zoomed, which the
+// title's blend only softened), and a magnified axis (a glow laid over the frame), already smooth: the title's blend on
+// those cost a third of the frame rate at 4K
+const char* kWideTap = R"(// the i-th of s reads on an axis: the 2s host texels from title texel j0 on, (1 - f) / s each in j0's, f / s each
+// in the next one's, taken two by two, a linear read between each pair weighted as the two are
+void WideAxis(bool direct, float u, float size, float j0, float f, int s, int i, out float at, out float w) {
+    if (direct) {
+        at = u;
+        w = 1;
+        return;
     }
-    return c / (n * n);
+    int a = 2 * i;
+    float wa = (a < s ? 1 - f : f) / s;
+    float wb = (a + 1 < s ? 1 - f : f) / s;
+    w = wa + wb;
+    at = (j0 * s + a + 0.5 + (w > 0 ? wb / w : 0)) / size;
+}
+float4 WideTap(Texture2D<float4> t, SamplerState smp, float2 uv, float2 size, bool lone) {
+    float2 foot = max(abs(ddx_fine(uv)), abs(ddy_fine(uv))) * size;
+    float2 off = abs(frac(uv * size) - 0.5);
+    // per axis, without vector logic operators (HLSL 2021 and FXC disagree on them)
+    float2 direct = lone ? step(foot, 1.25) : step(foot, 0.75) + step(abs(foot - 1), 2e-3) * step(off, 0.05);
+    int s = max((int)round(g_wide_scale), 1);
+    int nx = direct.x > 0 ? 1 : s;
+    int ny = direct.y > 0 ? 1 : s;
+    if (nx * ny == 1) return t.SampleLevel(smp, uv, 0);
+    float2 p = uv * size / s - 0.5;
+    float2 j0 = floor(p);
+    float2 f = p - j0;
+    float4 c = 0;
+    // up to a render scale of 4 unrolled, each axis's reads worked out once
+    if (s <= 4) {
+        float ax[4], wx[4], ay[4], wy[4];
+        [unroll] for (int i = 0; i < 4; i++) {
+            WideAxis(direct.x > 0, uv.x, size.x, j0.x, f.x, s, i, ax[i], wx[i]);
+            WideAxis(direct.y > 0, uv.y, size.y, j0.y, f.y, s, i, ay[i], wy[i]);
+        }
+        [unroll] for (int y = 0; y < 4; y++) {
+            [unroll] for (int x = 0; x < 4; x++) {
+                [branch] if (x < nx && y < ny) c += wx[x] * wy[y] * t.SampleLevel(smp, float2(ax[x], ay[y]), 0);
+            }
+        }
+        return c;
+    }
+    [loop] for (int y = 0; y < ny; y++) {
+        float ay, wy;
+        WideAxis(direct.y > 0, uv.y, size.y, j0.y, f.y, s, y, ay, wy);
+        [loop] for (int x = 0; x < nx; x++) {
+            float ax, wx;
+            WideAxis(direct.x > 0, uv.x, size.x, j0.x, f.x, s, x, ax, wx);
+            c += wx * wy * t.SampleLevel(smp, float2(ax, ay), 0);
+        }
+    }
+    return c;
 }
 )";
 
@@ -603,6 +652,7 @@ private:
     bool weighted_ = false;     // a getWeights of a flagged texture came before
     bool hooked_ = false;       // ShaderHooks::Compare replaced a compare
     bool resolve_fetches_ = false;  // pixel: 2D fetches that may read a resolve
+    uint8_t wide_fetches_[32] = {};  // pixel: per texture its WideTap fetches, counted up to 2
 };
 
 std::string Translator::Reg(uint32_t index, bool rel) const {
@@ -999,7 +1049,8 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         if (wide) {
             // a branch, as a ternary would run both
             Line("float4 ft;");
-            Line(F("[branch] if (g_wide_ps >> %u & 1) ft = WideTap(t%u, %s, uv, size);", t, t, smp.c_str()));
+            Line(F("[branch] if (g_wide_ps >> %u & 1) ft = WideTap(t%u, %s, uv, size, g_lone%u);", t, t, smp.c_str(), t));
+            if (wide_fetches_[t] < 2) wide_fetches_[t]++;
             Line("else ft = " + fetch + ";");
         } else {
             Line("float4 ft = " + fetch + ";");
@@ -1223,6 +1274,9 @@ void CommitAlu() {
     if (hooked_ || resolve_fetches_) s += "static float2 g_pixel;\n";
     if (hooked_) s += Hooks().Helpers();
     if (resolve_fetches_) s += std::string(kPointTexel) + kWideTap;
+    for (uint32_t i = 0; i < 32; i++) {
+        if (wide_fetches_[i]) s += F("static const bool g_lone%u = %s;\n", i, wide_fetches_[i] == 1 ? "true" : "false");
+    }
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};
         uint32_t dim = info_.textures[i].dimension & 3;

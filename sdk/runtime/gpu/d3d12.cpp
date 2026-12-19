@@ -232,6 +232,7 @@ struct Shown {
     D3D12_RESOURCE_STATES* state;
     float shift = 0;  // DrawConstants::resolve_shift of a resolve, else 0
     bool planar = false;  // a 2D resolve
+    float scale = 1;      // its host texels per title texel
 };
 
 // a stage's textures that are resolves and their shift (DrawConstants::resolved_ps)
@@ -517,6 +518,7 @@ size_t KeptSlot(const void* data, uint64_t a, uint64_t b) {
 struct Query {
     uint64_t fence = 0;  // submission the result is resolved in, 0 while recording
     bool open = false;
+    float scale = 1;  // the render scale its draws had
 };
 
 const char* kResolveHlsl = R"(
@@ -918,7 +920,8 @@ private:
     void LatchCpuRead(const uint32_t fetch[6]);
     void ReadBackResolve(CpuRead& read, Resolved& from);
     void LandCpuReads();
-    Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces = 1);
+    Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces = 1,
+                             float scale = 0);
     void DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it);
     void DropResolved(uint32_t base);
     void CopyResolved(Resolved& from, Resolved& to, const Rect& src, const Rect& dst);
@@ -2651,7 +2654,9 @@ Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetc
         // drawn with whole pixel centres, host texel i holds title position i / s, the console's texel i title
         // position i; drawn with half ones, the two already agree
         float shift = r.faces > 1 || r.half_centres ? 0 : (r.scale - 1) / 2;
-        return {r.res.Get(), &r.state, shift, r.faces == 1};
+        // one held at 1 under a bigger scale reads as any title sized texture does (TitleTexel)
+        bool title = r.scale == 1 && scale_ != 1;
+        return {r.res.Get(), &r.state, shift, r.faces == 1 && !title, r.scale};
     }
     Texture* tex = FrameTexture(fetch, t);
     if (tex && tex->swap) tex = tex->swap;
@@ -3850,7 +3855,8 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
     if (src && fi.block == 1 && fi.convert != xenos::Convert::Unsupported) {
         uint32_t w = std::max(r.dst_pitch, 1u);
         uint32_t h = std::max(r.dst_height, 1u);
-        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), fi.host, w, h, r.dst_faces);
+        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), fi.host, w, h, r.dst_faces,
+                                       HeldResolve(w, h, r.rect, src->depth) ? 1.0f : scale_);
         if (dst.copied != -1) resolved_changed_ = true;
         dst.copied = -1;
         dst.half_centres = Bits(s.Reg(kPaSuVtxCntl), 0, 1);
@@ -3880,16 +3886,18 @@ bool Fits(const Resolved& r, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_
 
 // the host texture read in place of guest memory; an address taking turns between formats or sizes (a depth and a
 // colour resolve to one address each frame) keeps its other textures instead of making them every time
-Resolved& D3D12Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces) {
+Resolved& D3D12Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces,
+                                       float scale) {
     constexpr size_t kSpares = 2;
+    if (scale <= 0) scale = scale_;
     Resolved& dst = resolved_[key];
-    if (Fits(dst, format, w, h, faces, scale_)) return dst;
+    if (Fits(dst, format, w, h, faces, scale)) return dst;
     resolved_changed_ = true;
     for (auto it = spare_resolved_.find(key); it != spare_resolved_.end() && it->first == key;) {
         auto next = std::next(it);
-        if (it->second.scale != scale_) {
+        if (it->second.scale != scale_ && it->second.scale != 1) {
             DropSpare(it);
-        } else if (Fits(it->second, format, w, h, faces, scale_)) {
+        } else if (Fits(it->second, format, w, h, faces, scale)) {
             std::swap(dst, it->second);
             return dst;
         }
@@ -3908,9 +3916,9 @@ Resolved& D3D12Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_
     dst.width = w;
     dst.height = h;
     dst.faces = faces;
-    dst.scale = scale_;
-    uint32_t hw = uint32_t(std::ceil(w * scale_));
-    uint32_t hh = uint32_t(std::ceil(h * scale_));
+    dst.scale = scale;
+    uint32_t hw = uint32_t(std::ceil(w * scale));
+    uint32_t hh = uint32_t(std::ceil(h * scale));
     D3D12_RESOURCE_DESC d = TextureDesc(format, hw, hh, faces);
     d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
@@ -3978,7 +3986,8 @@ void D3D12Backend::Copy(const CopyArgs& c) {
     Rect to = c.dst_rect;
     if (to.x2 <= to.x1 || to.y2 <= to.y1) to = {0, 0, int32_t(dst.width), int32_t(dst.height)};
     for (uint64_t key : keys) {
-        Resolved& out = EnsureResolved(ResolvedKey(dst.base, key), host, dst.width, dst.height);
+        float from_scale = resolved_[ResolvedKey(src.base, key)].scale;
+        Resolved& out = EnsureResolved(ResolvedKey(dst.base, key), host, dst.width, dst.height, 1, from_scale);
         if (out.copied != int32_t(dst.format)) resolved_changed_ = true;
         out.copied = int32_t(dst.format);
         if (out.res) CopyResolved(resolved_[ResolvedKey(src.base, key)], out, from, to);
@@ -3992,10 +4001,11 @@ void D3D12Backend::CopyResolved(Resolved& from, Resolved& to, const Rect& src, c
     Transition(to.res.Get(), to.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(to.view);
     L().cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-    float dw = (dst.x2 - dst.x1) * scale_;
-    float dh = (dst.y2 - dst.y1) * scale_;
-    D3D12_VIEWPORT vp{dst.x1 * scale_, dst.y1 * scale_, dw, dh, 0, 1};
-    D3D12_RECT sc{0, 0, LONG(std::ceil(to.width * scale_)), LONG(std::ceil(to.height * scale_))};
+    float ts = to.scale;
+    float dw = (dst.x2 - dst.x1) * ts;
+    float dh = (dst.y2 - dst.y1) * ts;
+    D3D12_VIEWPORT vp{dst.x1 * ts, dst.y1 * ts, dw, dh, 0, 1};
+    D3D12_RECT sc{0, 0, LONG(std::ceil(to.width * ts)), LONG(std::ceil(to.height * ts))};
     L().cl->RSSetViewports(1, &vp);
     L().cl->RSSetScissorRects(1, &sc);
     float w = float(from.width);
@@ -4098,12 +4108,14 @@ void D3D12Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     Transition(dst.res.Get(), dst.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
     // source in its own host pixels; destination in whole host pixels by HostRect's rule, so tiled resolves meet
     float ss = src.scale;
-    float k = ss / scale_;
+    float ds = dst.scale;
+    float k = ss / ds;
     Rect span{r.dst_x, r.dst_y, r.dst_x + r.rect.x2 - r.rect.x1, r.dst_y + r.rect.y2 - r.rect.y1};
-    D3D12_RECT to = HostRect(span, scale_);
+    D3D12_RECT to = HostRect(span, ds);
     float bias = src.depth ? 1.0f : std::exp2(float(r.exp_bias));
-    float sx = r.rect.x1 * ss + (to.left - r.dst_x * scale_) * k;
-    float sy = r.rect.y1 * ss + (to.top - r.dst_y * scale_) * k;
+    // a resolve held at 1 (HeldResolve) loads the middle host texel of each title texel
+    float sx = r.rect.x1 * ss + (to.left - r.dst_x * ds) * k;
+    float sy = r.rect.y1 * ss + (to.top - r.dst_y * ds) * k;
     float sw = (to.right - to.left) * k;
     float sh = (to.bottom - to.top) * k;
     float cb[8] = {sx, sy, sw, sh, float(src.samples), src.depth ? 1.0f : 0.0f, 0, bias};
@@ -4119,7 +4131,7 @@ void D3D12Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     }
     L().cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     D3D12_VIEWPORT vp{float(to.left), float(to.top), float(to.right - to.left), float(to.bottom - to.top), 0, 1};
-    D3D12_RECT sc{0, 0, LONG(std::ceil(dst.width * scale_)), LONG(std::ceil(dst.height * scale_))};
+    D3D12_RECT sc{0, 0, LONG(std::ceil(dst.width * ds)), LONG(std::ceil(dst.height * ds))};
     L().cl->RSSetViewports(1, &vp);
     L().cl->RSSetScissorRects(1, &sc);
     L().cl->SetPipelineState(pso);
@@ -4714,6 +4726,7 @@ void D3D12Backend::EndQuery(uint32_t q) {
     L().cl->ResolveQueryData(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, q, 1, query_read_.Get(), q * 8ull);
     // resolved in the next submission
     queries_[q].fence = fence_value_ + 1;
+    queries_[q].scale = scale_;
 }
 
 bool D3D12Backend::QueryResult(uint32_t q, uint32_t& samples) {
@@ -4726,7 +4739,7 @@ bool D3D12Backend::QueryResult(uint32_t q, uint32_t& samples) {
     D3D12_RANGE range{q * 8ull, q * 8ull + 8};
     uint64_t* p = nullptr;
     if (FAILED(query_read_->Map(0, &range, reinterpret_cast<void**>(&p)))) return false;
-    samples = uint32_t(std::min<uint64_t>(p[q], UINT32_MAX));
+    samples = TitleSamples(p[q], query.scale);
     D3D12_RANGE none{0, 0};
     query_read_->Unmap(0, &none);
     return true;

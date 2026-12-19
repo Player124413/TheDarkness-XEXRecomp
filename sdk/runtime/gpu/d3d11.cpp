@@ -656,6 +656,7 @@ private:
     ComPtr<ID3D11DepthStencilState> pass_depth_[2];  // none, then clear_depth's: written always
     std::vector<ComPtr<ID3D11Query>> queries_ = std::vector<ComPtr<ID3D11Query>>(kQuerySlots);
     std::vector<uint8_t> open_ = std::vector<uint8_t>(kQuerySlots);
+    std::vector<float> query_scales_ = std::vector<float>(kQuerySlots, 1.0f);  // the render scale each one's draws had
 
     // each stage's last variant, found again without a hash, vertex then pixel
     struct LastVariant {
@@ -2164,7 +2165,8 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
     if (src && fi.block == 1 && fi.convert != xenos::Convert::Unsupported) {
         uint32_t w = std::max(r.dst_pitch, 1u);
         uint32_t h = std::max(r.dst_height, 1u);
-        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), fi.host, w, h, src->scale, r.dst_faces);
+        float scale = HeldResolve(w, h, r.rect, src->depth) ? 1.0f : src->scale;
+        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), fi.host, w, h, scale, r.dst_faces);
         dst.copied = -1;
         if (dst.tex) CopyResolve(*src, dst, r);
         auto read = cpu_reads_.find(r.dst_base);
@@ -2652,6 +2654,7 @@ void D3D11Backend::EndQuery(uint32_t q) {
     q %= kQuerySlots;
     if (!open_[q]) return;
     open_[q] = 0;
+    query_scales_[q] = scale_;
     ctx_->End(queries_[q].Get());
 }
 
@@ -2660,7 +2663,7 @@ bool D3D11Backend::QueryResult(uint32_t q, uint32_t& samples) {
     if (open_[q] || !queries_[q]) return false;
     UINT64 count = 0;
     if (ctx_->GetData(queries_[q].Get(), &count, sizeof(count), 0) != S_OK) return false;
-    samples = uint32_t(std::min<UINT64>(count, UINT32_MAX));
+    samples = TitleSamples(count, query_scales_[q]);
     return true;
 }
 

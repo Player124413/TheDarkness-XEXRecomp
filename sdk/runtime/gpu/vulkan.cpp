@@ -1128,6 +1128,7 @@ private:
         bool open = false;
         std::vector<uint32_t> draws;
         uint64_t value = 0;  // the submit the last draw went in
+        float scale = 1;     // the render scale its draws had
     };
     std::vector<TitleQuery> title_queries_ = std::vector<TitleQuery>(kQuerySlots);
     std::vector<uint32_t> open_queries_;
@@ -4115,7 +4116,8 @@ void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
     if (src && fi.block == 1 && fi.convert != xenos::Convert::Unsupported && Vk(fi.host) != VK_FORMAT_UNDEFINED) {
         uint32_t w = std::max(r.dst_pitch, 1u);
         uint32_t h = std::max(r.dst_height, 1u);
-        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), fi.host, w, h, src->scale, r.dst_faces);
+        float scale = HeldResolve(w, h, r.rect, src->depth) ? 1.0f : src->scale;
+        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), fi.host, w, h, scale, r.dst_faces);
         dst.copied = -1;
         // a resolve over a texture draws read since it was last written goes in a submit of its own. The Darkness's
         // bloom and colour grade chains resolve rect by rect into one texture, drawing from it in between; recorded
@@ -4643,6 +4645,7 @@ void VulkanBackend::EndQuery(uint32_t q) {
     TitleQuery& t = title_queries_[q];
     if (!t.open) return;
     t.open = false;
+    t.scale = scale_;
     std::erase(open_queries_, q);
 }
 
@@ -4663,7 +4666,7 @@ bool VulkanBackend::QueryResult(uint32_t q, uint32_t& samples) {
         VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT;
         if (vkGetQueryPoolResults(device_, query_pool_, d, 1, sizeof(n), &n, sizeof(n), flags) == VK_SUCCESS) sum += n;
     }
-    samples = uint32_t(std::min<uint64_t>(sum, UINT32_MAX));
+    samples = TitleSamples(sum, t.scale);
     return true;
 }
 

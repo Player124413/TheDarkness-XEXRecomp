@@ -14,6 +14,18 @@ namespace gpu {
 
 constexpr uint32_t kQuerySlots = 4096;  // occlusion query numbers wrap at this
 
+inline uint32_t TitleSamples(uint64_t host, float scale) {
+    double title = scale > 1.0f ? double(host) / (double(scale) * double(scale)) : double(host);
+    return title + 0.5 < double(UINT32_MAX) ? uint32_t(title + 0.5) : UINT32_MAX;
+}
+
+inline bool LookupResolve(uint32_t w, uint32_t h) { return (w < h ? w : h) <= 32; }
+inline bool HeldResolve(uint32_t w, uint32_t h, const Rect& rect, bool depth) {
+    uint32_t rw = uint32_t(rect.x2 - rect.x1);
+    uint32_t rh = uint32_t(rect.y2 - rect.y1);
+    return LookupResolve(w, h) || (!depth && rw * 2 <= w && rh * 2 <= h);
+}
+
 // what the title's Direct3D hands the renderer: CreateShader and Info on the title's thread, the rest in order on the
 // render thread once Threaded wraps it; calls other than Info come one at a time
 class Backend {
@@ -90,4 +102,4 @@ std::unique_ptr<Backend> Threaded(app::Renderer renderer);
 // F3: save the next frame, every draw and target, under diag::CaptureDir
 inline std::atomic<bool> g_capture{false};
 
-}
+}  // namespace gpu
