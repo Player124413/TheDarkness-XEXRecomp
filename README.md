@@ -23,7 +23,7 @@ The latest version of [TheDarkness-XEXRecomp](https://github.com/vini1264/TheDar
 ### Display
 - **Any resolution** - Desktop resolution by default, or any mode the monitor supports, in fullscreen, borderless or windowed mode, on the monitor of your choice.
 - **Aspect ratios** - Auto (follows the resolution), 16:9, 16:10 and 21:9. Wider screens see more to the sides (Hor+) and 16:10 keeps the full 16:9 view (Vert+). Menus, HUD and fades stay 16:9, centered.
-- **Frame rate limit** - 30, 60, 120, 144, the monitor's refresh rate, or unlimited, with VSync on or off.
+- **Frame rate limit** - 30, 60, 120, 144, the monitor's refresh rate, a little under it for G-Sync and FreeSync, or unlimited, with VSync on or off.
 - **FPS counter** - Drawn in the top left corner with the game's own font.
 
 ### Graphics
