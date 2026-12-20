@@ -31,7 +31,6 @@ struct RECT {
     LONG bottom;
 };
 #endif
-inline HMODULE GetModuleHandleW(const wchar_t*) { return nullptr; }
 #ifndef LPSTR
 typedef char* LPSTR;
 #endif
