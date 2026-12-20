@@ -89,7 +89,7 @@ class LauncherActivity : AppCompatActivity() {
         // Two-column dashboard (landscape phones/tablets)
         val columns = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            baselineAligned = false
+            isBaselineAligned = false
         }
         val leftCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
