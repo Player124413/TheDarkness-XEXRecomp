@@ -37,11 +37,13 @@
 #include <vector>
 
 #include "app/app.h"
+#ifndef __ANDROID__
 #include "backends/imgui_impl_vulkan.h"
 #include "backends/imgui_impl_win32.h"
+#include "imgui.h"
+#endif
 #include "core/diag.h"
 #include "core/log.h"
-#include "imgui.h"
 #include "kernel/memory.h"
 
 namespace gpu {
@@ -49,9 +51,15 @@ namespace gpu {
 namespace {
 
 constexpr int kFrames = 3;  // frames in flight, as the Direct3D renderers keep
+#ifdef __ANDROID__
+constexpr VkDeviceSize kDataChunk = 16ull << 20;   // lean mobile chunk sizing
+constexpr VkDeviceSize kConstChunk = 4ull << 20;
+constexpr VkDeviceSize kStageChunk = 16ull << 20;
+#else
 constexpr VkDeviceSize kDataChunk = 32ull << 20;   // indices and vertex bytes, a chunk at a time
 constexpr VkDeviceSize kConstChunk = 8ull << 20;   // constant buffers
 constexpr VkDeviceSize kStageChunk = 16ull << 20;  // texture uploads; a bigger one takes a buffer of its own
+#endif
 constexpr uint32_t kDrawData = 16u << 20;          // a draw's indices and vertices, at most
 constexpr uint32_t kDrawConsts = 64u << 10;        // a draw's constant buffers, at most
 constexpr VkDeviceSize kBlockBytes = 64ull << 20;  // device memory taken at a time
@@ -78,16 +86,27 @@ struct DirectStream {
 };
 constexpr uint64_t kDirectFrames = 2;
 constexpr uint32_t kDirectRewrites = 2;
+#ifdef __ANDROID__
+constexpr uint32_t kLanes = 4;       // balanced for mobile big.LITTLE clusters & RAM
+constexpr size_t kLaneDraws = 32;
+constexpr VkDeviceSize kLaneDataChunk = 4ull << 20;
+constexpr VkDeviceSize kLaneConstChunk = 1ull << 20;
+#else
 constexpr uint32_t kLanes = 9;       // the render thread's, then batch lanes: twice the 4-core host's threads, so
                                      // one that wakes late takes fewer (+0.6 fps in the canal)
 constexpr size_t kLaneDraws = 32;    // a batch's draws per lane, at least: 32 beat 64 and 128 in the canal
 constexpr VkDeviceSize kLaneDataChunk = 8ull << 20;  // a batch lane's chunks, smaller: there are several of them
 constexpr VkDeviceSize kLaneConstChunk = 2ull << 20;
+#endif
 constexpr uint32_t kPassBuffers = 2;  // a pass's b0 and b1
 constexpr uint32_t kPassViews = 9;    // t0 to t8
 constexpr uint32_t kPassSamplers = 2;  // s0 and s1
 constexpr uint32_t kQueries = 16384;  // per draw occlusion queries in flight, several frames of counted draws
+#ifdef __ANDROID__
+constexpr VkFormat kSwapFormat = VK_FORMAT_R8G8B8A8_UNORM;
+#else
 constexpr VkFormat kSwapFormat = VK_FORMAT_B8G8R8A8_UNORM;
+#endif
 constexpr VkFormat kDepthFormat = kVulkanDepthFormat;
 constexpr VkImageLayout kAttachment = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
 constexpr VkImageLayout kReadOnly = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
@@ -1317,8 +1336,10 @@ VulkanBackend::~VulkanBackend() {
             timeline_owner_->device = VK_NULL_HANDLE;
         }
         if (ui_ready_) {
+#ifndef __ANDROID__
             std::lock_guard lock(app::UiLock());
             ImGui_ImplVulkan_Shutdown();
+#endif
         }
         SavePipelineCache(true);
         pool_.Wait();
@@ -1367,7 +1388,7 @@ VulkanBackend::~VulkanBackend() {
         vkDestroyPipelineCache(device_, cache_, nullptr);
         if (guest_buf_) vkDestroyBuffer(device_, guest_buf_, nullptr);
         if (guest_mem_) vkFreeMemory(device_, guest_mem_, nullptr);
-        vkDestroyDescriptorPool(device_, ui_pool_, nullptr);
+        if (ui_pool_) vkDestroyDescriptorPool(device_, ui_pool_, nullptr);
         vkDestroyPipelineLayout(device_, draw_layout_, nullptr);
         vkDestroyPipelineLayout(device_, pass_layout_, nullptr);
         for (VkDescriptorSetLayout l : draw_layouts_) vkDestroyDescriptorSetLayout(device_, l, nullptr);
@@ -1454,9 +1475,23 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
 bool VulkanBackend::CreateInstance() {
     instance_ = CreateVulkanInstance();
     if (!instance_) {
-        LOGE("Vulkan: no Vulkan 1.3 instance");
+        LOGE("Vulkan: no compatible Vulkan instance");
         return false;
     }
+#ifdef __ANDROID__
+    ANativeWindow* win = static_cast<ANativeWindow*>(app::Window());
+    if (!win) {
+        LOGE("Vulkan: no ANativeWindow available");
+        return false;
+    }
+    VkAndroidSurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+    si.window = win;
+    if (vkCreateAndroidSurfaceKHR(instance_, &si, nullptr, &surface_) != VK_SUCCESS) {
+        surface_ = VK_NULL_HANDLE;
+        LOGE("Vulkan: no Android surface for the window");
+        return false;
+    }
+#else
     VkWin32SurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
     si.hinstance = GetModuleHandleW(nullptr);
     si.hwnd = static_cast<HWND>(app::Window());
@@ -1465,6 +1500,7 @@ bool VulkanBackend::CreateInstance() {
         LOGE("Vulkan: no surface for the window");
         return false;
     }
+#endif
     return true;
 }
 
@@ -1524,34 +1560,91 @@ bool VulkanBackend::CreateDevice() {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     VkPhysicalDeviceVulkan12Features has12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     if (has_border) has12.pNext = &border;
-    VkPhysicalDeviceFeatures2 has{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &has12};
+    VkPhysicalDeviceFeatures2 has{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+#ifdef __ANDROID__
+    if (props_.apiVersion >= VK_API_VERSION_1_2) has.pNext = &has12;
+    else if (has_border) has.pNext = &border;
+#else
+    has.pNext = &has12;
+#endif
     vkGetPhysicalDeviceFeatures2(physical_, &has);
     custom_border_ = has_border && border.customBorderColors && border.customBorderColorWithoutFormat;
     aniso_ = has.features.samplerAnisotropy;
     wireframe_ = has.features.fillModeNonSolid;
     precise_ = has.features.occlusionQueryPrecise;
     robust_ = has.features.robustBufferAccess;
-    mirror_once_ = has12.samplerMirrorClampToEdge;
+    mirror_once_ = (props_.apiVersion >= VK_API_VERSION_1_2) && has12.samplerMirrorClampToEdge;
 
-    std::vector<const char*> names = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+    std::vector<const char*> names = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    if (HasExtension(ext, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
+        names.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    }
     if (custom_border_) names.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     if (HasExtension(ext, VK_EXT_HDR_METADATA_EXTENSION_NAME)) names.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
     host_import_ = HasExtension(ext, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     if (host_import_) names.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+
     VkPhysicalDeviceCustomBorderColorFeaturesEXT want_border{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     want_border.customBorderColors = want_border.customBorderColorWithoutFormat = VK_TRUE;
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     f13.dynamicRendering = f13.synchronization2 = VK_TRUE;
-    if (custom_border_) f13.pNext = &want_border;
-    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
+    VkPhysicalDeviceDynamicRenderingFeaturesKHR f_dyn{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
+    f_dyn.dynamicRendering = VK_TRUE;
+    VkPhysicalDeviceSynchronization2FeaturesKHR f_sync2{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
+    f_sync2.synchronization2 = VK_TRUE;
+    VkPhysicalDeviceTimelineSemaphoreFeaturesKHR f_tl{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR};
+    f_tl.timelineSemaphore = VK_TRUE;
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     f12.timelineSemaphore = VK_TRUE;
     f12.samplerMirrorClampToEdge = mirror_once_;
-    VkPhysicalDeviceFeatures2 want{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
+
+    VkPhysicalDeviceFeatures2 want{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    void** tail = &want.pNext;
+#ifdef __ANDROID__
+    if (props_.apiVersion >= VK_API_VERSION_1_2) {
+        *tail = &f12;
+        tail = &f12.pNext;
+    } else if (HasExtension(ext, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
+        names.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+        *tail = &f_tl;
+        tail = &f_tl.pNext;
+    }
+    if (props_.apiVersion >= VK_API_VERSION_1_3) {
+        *tail = &f13;
+        tail = &f13.pNext;
+    } else {
+        if (HasExtension(ext, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) {
+            names.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+            *tail = &f_dyn;
+            tail = &f_dyn.pNext;
+        }
+        if (HasExtension(ext, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) {
+            names.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+            *tail = &f_sync2;
+            tail = &f_sync2.pNext;
+        }
+    }
+    if (custom_border_) {
+        *tail = &want_border;
+        tail = &want_border.pNext;
+    }
+    VkPhysicalDeviceFeatures& f = want.features;
+    f.textureCompressionBC = has.features.textureCompressionBC;
+    f.independentBlend = has.features.independentBlend;
+    f.shaderClipDistance = has.features.shaderClipDistance;
+#else
+    if (custom_border_) f13.pNext = &want_border;
+    f12.pNext = &f13;
+    want.pNext = &f12;
     VkPhysicalDeviceFeatures& f = want.features;
     f.textureCompressionBC = VK_TRUE;
     f.independentBlend = VK_TRUE;
     f.shaderClipDistance = VK_TRUE;
+#endif
     f.samplerAnisotropy = aniso_;
     f.fillModeNonSolid = wireframe_;
     f.occlusionQueryPrecise = precise_;
@@ -1694,13 +1787,38 @@ void VulkanBackend::DestroySwapImages() {
 
 // at the window's client size; a minimized window gets its swap chain once it is back
 bool VulkanBackend::CreateSwapChain() {
+#ifdef __ANDROID__
+    app::Mode dm = app::Desktop();
+    uint32_t w = std::max<uint32_t>(dm.width, 1);
+    uint32_t h = std::max<uint32_t>(dm.height, 1);
+    uint32_t fmt_count = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(physical_, surface_, &fmt_count, nullptr);
+    if (fmt_count > 0) {
+        std::vector<VkSurfaceFormatKHR> fmts(fmt_count);
+        vkGetPhysicalDeviceSurfaceFormatsKHR(physical_, surface_, &fmt_count, fmts.data());
+        bool picked = false;
+        for (const auto& sf : fmts) {
+            if (sf.format == VK_FORMAT_R8G8B8A8_UNORM && sf.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                swap_format_ = sf.format;
+                swap_space_ = sf.colorSpace;
+                picked = true;
+                break;
+            }
+        }
+        if (!picked) {
+            swap_format_ = fmts[0].format;
+            swap_space_ = fmts[0].colorSpace;
+        }
+    }
+#else
     HWND hwnd = static_cast<HWND>(app::Window());
     RECT rc;
     GetClientRect(hwnd, &rc);
-    VkSurfaceCapabilitiesKHR caps;
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_, surface_, &caps);
     uint32_t w = uint32_t(std::max<LONG>(rc.right - rc.left, 1));
     uint32_t h = uint32_t(std::max<LONG>(rc.bottom - rc.top, 1));
+#endif
+    VkSurfaceCapabilitiesKHR caps;
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_, surface_, &caps);
     if (caps.currentExtent.width != UINT32_MAX) {
         w = caps.currentExtent.width;
         h = caps.currentExtent.height;
@@ -1813,6 +1931,11 @@ PFN_vkVoidFunction VulkanBackend::UiFunction(const char* name, void* self) {
 }
 
 bool VulkanBackend::InitUi() {
+#ifdef __ANDROID__
+    // Android draws touch controls & HUD in a native view layer over the Vulkan SurfaceView.
+    ui_ready_ = false;
+    return true;
+#else
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
@@ -1842,6 +1965,7 @@ bool VulkanBackend::InitUi() {
     }
     ui_ready_ = true;
     return true;
+#endif
 }
 
 // cache\pipelines_vulkan.bin: the driver's own header names the device and driver it is for, a stale one it ignores
@@ -4344,11 +4468,18 @@ void VulkanBackend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r
 
 // the window's size or the vsync setting changed: a new swap chain once the GPU is idle
 bool VulkanBackend::ResizeSwap() {
+#ifdef __ANDROID__
+    if (!app::Window()) return false;
+    app::Mode dm = app::Desktop();
+    uint32_t w = dm.width;
+    uint32_t h = dm.height;
+#else
     HWND hwnd = static_cast<HWND>(app::Window());
     RECT rc;
     GetClientRect(hwnd, &rc);
     uint32_t w = uint32_t(std::max<LONG>(rc.right - rc.left, 0));
     uint32_t h = uint32_t(std::max<LONG>(rc.bottom - rc.top, 0));
+#endif
     if (!w || !h) return false;
     bool changed = w != swap_w_ || h != swap_h_ || app::Get().vsync != vsync_ || swap_stale_ || !swapchain_;
     if (!changed) return true;
@@ -4394,6 +4525,9 @@ void VulkanBackend::ClearSwapImage(Image& bb) {
 }
 
 void VulkanBackend::RenderUi(uint32_t index) {
+#ifdef __ANDROID__
+    (void)index;
+#else
     std::lock_guard lock(app::UiLock());
     app::PrepareUiAtlas();
     ImGui_ImplVulkan_NewFrame();
@@ -4406,6 +4540,7 @@ void VulkanBackend::RenderUi(uint32_t index) {
     BeginRendering(bb, bb.attach);
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), Cmd());
     Unbind();
+#endif
 }
 
 // the frame and the UI into the swap chain image, then shown; a minimized window shows nothing

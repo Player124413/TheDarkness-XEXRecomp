@@ -33,6 +33,7 @@ set(RUNTIME_SOURCES
     android_app.cpp
     android_platform.cpp
     android_runtime_bridge.cpp
+    android_shader_compiler.cpp
     android_perf.cpp
     android_audio.cpp
     android_input.cpp
@@ -78,12 +79,14 @@ set(RUNTIME_SOURCES
     # Audio (XMA mixer; XAudio2 sink + optional XMA/WMA fallback provided by Android bridge; Media Foundation song_player excluded)
     ${SDK_DIR}/runtime/audio/xma.cpp
 
-    # GPU core (Vulkan backend adapter in Milestone 1; full vulkan.cpp + SPIR-V compiler in Milestone 2)
+    # GPU core (FULL real Vulkan 3D renderer + SPIR-V shader cache!)
+    ${SDK_DIR}/runtime/gpu/backend_common.cpp
     ${SDK_DIR}/runtime/gpu/latency.cpp
     ${SDK_DIR}/runtime/gpu/recipes.cpp
     ${SDK_DIR}/runtime/gpu/shader_object.cpp
     ${SDK_DIR}/runtime/gpu/shaders.cpp
     ${SDK_DIR}/runtime/gpu/threaded.cpp
+    ${SDK_DIR}/runtime/gpu/vulkan.cpp
     ${SDK_DIR}/runtime/gpu/vulkan_api.cpp
     ${SDK_DIR}/runtime/gpu/xenos_format.cpp
 
@@ -114,6 +117,21 @@ set(RUNTIME_SOURCES
     ${REPO_ROOT}/src/game/xma_playback.cpp
 )
 
+# Optional ARM64 LGPL FFmpeg headers for real XMA/WMA audio decoding (built in CI)
+set(FFMPEG_INC "${REPO_ROOT}/third_party/ffmpeg-android/include" CACHE PATH "Path to ARM64 FFmpeg include/")
+if(EXISTS "${FFMPEG_INC}/libavcodec/avcodec.h")
+    message(STATUS "Enabling REAL ARM64 FFmpeg XMA/WMA audio decoders from ${FFMPEG_INC}")
+    list(APPEND RUNTIME_SOURCES
+        ${SDK_DIR}/runtime/audio/libav.cpp
+        ${SDK_DIR}/runtime/audio/xma_decoder.cpp
+        ${SDK_DIR}/runtime/audio/wma_decoder.cpp
+    )
+    set(HAS_FFMPEG ON)
+else()
+    message(STATUS "FFmpeg headers not found; using silence fallback for XMA/WMA")
+    set(HAS_FFMPEG OFF)
+endif()
+
 add_library(darkness_android SHARED ${RUNTIME_SOURCES})
 
 target_include_directories(darkness_android PRIVATE
@@ -125,6 +143,10 @@ target_include_directories(darkness_android PRIVATE
     ${COMPAT_DIR}
     ${TOMLPP_INC}
 )
+if(HAS_FFMPEG)
+    target_include_directories(darkness_android PRIVATE ${FFMPEG_INC})
+    target_compile_definitions(darkness_android PRIVATE HAS_ANDROID_FFMPEG=1)
+endif()
 
 target_compile_definitions(darkness_android PRIVATE
     VK_NO_PROTOTYPES

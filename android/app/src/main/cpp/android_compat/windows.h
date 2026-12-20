@@ -22,6 +22,16 @@ typedef uint16_t WORD;
 #ifndef LONG
 typedef int32_t LONG;
 #endif
+#ifndef RECT_DEFINED
+#define RECT_DEFINED
+struct RECT {
+    LONG left;
+    LONG top;
+    LONG right;
+    LONG bottom;
+};
+#endif
+inline HMODULE GetModuleHandleW(const wchar_t*) { return nullptr; }
 #ifndef LPSTR
 typedef char* LPSTR;
 #endif

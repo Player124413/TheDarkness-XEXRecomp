@@ -26,6 +26,11 @@ const std::string kAvcodec = "avcodec-" + std::to_string(LIBAVCODEC_VERSION_MAJO
 const std::string kAvutil = "avutil-" + std::to_string(LIBAVUTIL_VERSION_MAJOR) + ".dll";
 void* OpenLibrary(const std::string& name) { return LoadLibraryA(name.c_str()); }
 void* Symbol(void* lib, const char* name) { return reinterpret_cast<void*>(GetProcAddress(HMODULE(lib), name)); }
+#elif defined(__ANDROID__)
+const std::string kAvcodec = "libavcodec.so";
+const std::string kAvutil = "libavutil.so";
+void* OpenLibrary(const std::string& name) { return dlopen(name.c_str(), RTLD_NOW); }
+void* Symbol(void* lib, const char* name) { return dlsym(lib, name); }
 #else
 const std::string kAvcodec = "libavcodec.so." + std::to_string(LIBAVCODEC_VERSION_MAJOR);
 const std::string kAvutil = "libavutil.so." + std::to_string(LIBAVUTIL_VERSION_MAJOR);

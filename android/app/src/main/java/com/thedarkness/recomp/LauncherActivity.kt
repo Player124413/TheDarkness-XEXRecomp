@@ -34,15 +34,68 @@ class LauncherActivity : AppCompatActivity() {
 
     private val pickGameFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
         if (uri != null) {
-            contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: SecurityException) {
+                // Provider may not offer persistable grants; immediate copy still works
+            }
             settings.gameDirUri = uri.toString()
             store.save(settings)
-            refreshStatus()
-            Toast.makeText(this, "Game folder linked", Toast.LENGTH_SHORT).show()
+            startGameFolderImport(uri)
         }
+    }
+
+    private fun startGameFolderImport(treeUri: Uri) {
+        val cancel = java.util.concurrent.atomic.AtomicBoolean(false)
+        val statusMsg = TextView(this).apply {
+            text = "Scanning folder..."
+            textSize = 13f
+            setPadding(dp(20), dp(14), dp(20), dp(10))
+        }
+        val bar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            setPadding(dp(20), 0, dp(20), dp(14))
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(statusMsg)
+            addView(bar)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Importing Game Files")
+            .setView(box)
+            .setCancelable(false)
+            .setNegativeButton("Cancel") { _, _ -> cancel.set(true) }
+            .create()
+        dialog.show()
+
+        Thread {
+            val res = GameImporter.importTree(applicationContext, treeUri, cancel) { p ->
+                runOnUiThread {
+                    if (p.totalFiles > 0) {
+                        bar.isIndeterminate = false
+                        bar.max = p.totalFiles
+                        bar.progress = p.filesDone
+                    }
+                    val mb = p.bytesCopied / (1024.0 * 1024.0)
+                    statusMsg.text = "${p.filesDone}/${p.totalFiles} · ${String.format("%.1f MB", mb)}\n${p.currentName}"
+                }
+            }
+            runOnUiThread {
+                if (dialog.isShowing) dialog.dismiss()
+                refreshStatus()
+                val mb = res.totalBytes / (1024.0 * 1024.0)
+                val msg = if (res.cancelled) {
+                    "Import cancelled (${res.copied} copied, ${res.skipped} skipped)"
+                } else {
+                    "Imported ${res.copied} files (${String.format("%.1f MB", mb)}), ${res.skipped} skipped, ${res.failed} failed"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            }
+        }.start()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -52,8 +105,9 @@ class LauncherActivity : AppCompatActivity() {
         NativeBridge.attachVibrator(this)
 
         if (NativeBridge.loaded) {
+            GameImporter.extractBundledShaders(this)
             NativeBridge.nativeInit(filesDir.absolutePath, cacheDir.absolutePath, applicationInfo.nativeLibraryDir)
-            NativeBridge.nativeScanGameFiles(File(filesDir, "assets").absolutePath)
+            NativeBridge.nativeScanGameFiles(GameImporter.activeAssetsDir(this).absolutePath)
             store.pushToNative(settings)
         }
 
@@ -387,11 +441,13 @@ class LauncherActivity : AppCompatActivity() {
             fileCheckText.text = "Native library not compiled in this preview."
             return
         }
-        NativeBridge.nativeScanGameFiles(File(filesDir, "assets").absolutePath)
+        NativeBridge.nativeScanGameFiles(GameImporter.activeAssetsDir(this).absolutePath)
         val status = JSONObject(NativeBridge.nativeGetStatusJson())
         val diag = JSONObject(NativeBridge.nativeGetDiagnosticsJson())
-        val hasGame = status.optBoolean("hasXex") || status.optBoolean("hasIso") || settings.gameDirUri.isNotEmpty()
+        val hasGame = status.optBoolean("hasXex") || status.optBoolean("hasIso")
         val hasCode = status.optBoolean("hasCodeSo")
+        val hasShaders = status.optBoolean("hasShaders")
+        val shaderMb = status.optLong("shaderBytes", 0L) / (1024.0 * 1024.0)
         val ready = status.optBoolean("ready")
 
         statusBadge.text = when {
@@ -417,7 +473,11 @@ class LauncherActivity : AppCompatActivity() {
             append("${mark(hasGame)} Game Assets (default.xex / .iso)\n")
             append("${mark(status.optBoolean("hasUpdate"))} Title Update #1 (optional)\n")
             append("${mark(hasCode)} Compiled ARM64 Code (libdarkness_code.so)\n")
+            append("${mark(hasShaders)} SPIR-V Shaders (${String.format("%.1f MB", shaderMb)})\n")
             append("${mark(status.optBoolean("vulkanOk"))} Vulkan GPU Ready (HW BC: ${diag.optBoolean("bcHw")})")
+            if (!hasGame) {
+                append("\n\nUSB path: ${GameImporter.preferredAssetsDir(this@LauncherActivity).absolutePath}")
+            }
             if (!hasCode) {
                 append("\n\n${getString(R.string.status_preview_note)}")
             }
@@ -442,6 +502,7 @@ class LauncherActivity : AppCompatActivity() {
                 append("Code SO: ${s.optString("codeSoPath").ifEmpty { "missing" }}\n")
                 val err = s.optString("codeError")
                 if (err.isNotEmpty()) append("Code Error: $err\n")
+                append("SPIR-V Shaders: ${String.format("%.2f MB", s.optLong("shaderBytes", 0L) / (1024.0 * 1024.0))}\n")
                 append("Engine Running: ${s.optBoolean("engineRunning")}")
             }
         } else {

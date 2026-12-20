@@ -92,8 +92,10 @@ struct Status {
     bool has_iso = false;
     bool has_update = false;
     bool has_code_so = false;
+    bool has_shaders = false;
     bool vulkan_ok = false;
     bool engine_running = false;
+    uint64_t shader_bytes = 0;
     std::string data_dir;
     std::string game_dir;
     std::string native_lib_dir;
@@ -525,9 +527,20 @@ void ScanGameFiles(const std::string& game_dir) {
             LOGR("libdarkness_code.so not loaded (%s)", last_err.c_str());
         }
     }
-    LOGR("Scanned '%s': xex=%d iso=%d tu=%d code_so=%d path='%s'",
+    g_status.has_shaders = false;
+    g_status.shader_bytes = 0;
+    {
+        fs::path spv = fs::path(g_status.data_dir) / "share" / "shaders_spirv.bin";
+        std::error_code sec;
+        if (fs::exists(spv, sec) && fs::is_regular_file(spv, sec)) {
+            g_status.shader_bytes = fs::file_size(spv, sec);
+            g_status.has_shaders = g_status.shader_bytes > 16;
+        }
+    }
+    LOGR("Scanned '%s': xex=%d iso=%d tu=%d code_so=%d shaders=%lluB path='%s'",
          game_dir.c_str(), int(g_status.has_xex), int(g_status.has_iso),
-         int(g_status.has_update), int(g_status.has_code_so), g_status.code_so_path.c_str());
+         int(g_status.has_update), int(g_status.has_code_so),
+         static_cast<unsigned long long>(g_status.shader_bytes), g_status.code_so_path.c_str());
 }
 
 std::string StatusJson() {
@@ -538,6 +551,8 @@ std::string StatusJson() {
        << "\"hasIso\":" << (g_status.has_iso ? "true" : "false") << ","
        << "\"hasUpdate\":" << (g_status.has_update ? "true" : "false") << ","
        << "\"hasCodeSo\":" << (g_status.has_code_so ? "true" : "false") << ","
+       << "\"hasShaders\":" << (g_status.has_shaders ? "true" : "false") << ","
+       << "\"shaderBytes\":" << g_status.shader_bytes << ","
        << "\"vulkanOk\":" << (g_status.vulkan_ok ? "true" : "false") << ","
        << "\"engineRunning\":" << (g_status.engine_running ? "true" : "false") << ","
        << "\"codeSoPath\":\"" << JsonEsc(g_status.code_so_path) << "\","
@@ -603,8 +618,11 @@ void OnSurfaceCreated(ANativeWindow* window, int width, int height) {
         g_paused.store(false);
         g_render_thread = std::thread([] {
             if (TryBootRealGame()) {
-                LOGR("Real game runtime booted! Waiting on guest exit...");
+                // Real sdk/runtime/gpu/vulkan.cpp owns ANativeWindow from here on!
+                LOGR("Real game runtime booted! VulkanBackend owns the ANativeWindow.");
+                return;
             }
+            // Preview/diagnostic loop when game assets or libdarkness_code.so are missing.
             RenderLoop();
         });
     } else {

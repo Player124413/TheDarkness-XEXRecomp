@@ -76,6 +76,98 @@ jobs:
             --bodies-out android/app/src/main/cpp/generated_symbols/host_bodies_android.cpp \
             --scan src sdk/runtime
 
+      - name: Cache ARM64 LGPL FFmpeg (XMA/WMA decoders)
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/ffmpeg-android
+            android/app/src/main/jniLibs/arm64-v8a/libavcodec.so
+            android/app/src/main/jniLibs/arm64-v8a/libavutil.so
+          key: ffmpeg-7.1-arm64-ndk27-xma-wma-v1
+
+      - name: Build ARM64 LGPL FFmpeg (XMA/WMA decoders)
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/$NDK_VERSION}"
+          TOOLCHAIN="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64"
+          API="$ANDROID_API"
+          OUT_DIR="$PWD/third_party/ffmpeg-android"
+          mkdir -p /tmp/ffmpeg_src "$OUT_DIR" android/app/src/main/jniLibs/arm64-v8a
+          curl -fSL --retry 3 "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n7.1.tar.gz" | tar -xz -C /tmp/ffmpeg_src --strip-components=1
+          cd /tmp/ffmpeg_src
+          ./configure \
+            --prefix="$OUT_DIR" \
+            --enable-cross-compile \
+            --target-os=android \
+            --arch=aarch64 \
+            --cc="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang" \
+            --cxx="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++" \
+            --ar="$TOOLCHAIN/bin/llvm-ar" \
+            --ranlib="$TOOLCHAIN/bin/llvm-ranlib" \
+            --strip="$TOOLCHAIN/bin/llvm-strip" \
+            --nm="$TOOLCHAIN/bin/llvm-nm" \
+            --sysroot="$TOOLCHAIN/sysroot" \
+            --enable-shared \
+            --disable-static \
+            --enable-small \
+            --disable-asm \
+            --disable-programs \
+            --disable-doc \
+            --disable-network \
+            --disable-everything \
+            --disable-avdevice \
+            --disable-avformat \
+            --disable-avfilter \
+            --disable-swscale \
+            --disable-swresample \
+            --enable-decoder=xma1,xma2,wmav2,wmapro,wmavoice \
+            --extra-ldflags="-Wl,-z,max-page-size=16384" \
+            --extra-cflags="-O2 -fPIC" || (tail -n 60 ffbuild/config.log; exit 1)
+          # Use unversioned Android SONAMEs so DT_NEEDED is libavutil.so (APK jniLibs strips .so.N)
+          sed -i 's/^SLIBNAME_WITH_MAJOR=.*/SLIBNAME_WITH_MAJOR=$(SLIBPREF)$(FULLNAME)$(SLIBSUF)/' ffbuild/config.mak
+          sed -i 's/^SLIB_INSTALL_NAME=.*/SLIB_INSTALL_NAME=$(SLIBPREF)$(FULLNAME)$(SLIBSUF)/' ffbuild/config.mak
+          sed -i 's/^SLIB_INSTALL_LINKS=.*/SLIB_INSTALL_LINKS=/' ffbuild/config.mak
+          make -j"$(nproc)"
+          make install
+          cd "$GITHUB_WORKSPACE"
+          cp -L "$OUT_DIR/lib/libavcodec.so" android/app/src/main/jniLibs/arm64-v8a/libavcodec.so
+          cp -L "$OUT_DIR/lib/libavutil.so" android/app/src/main/jniLibs/arm64-v8a/libavutil.so
+          readelf -d android/app/src/main/jniLibs/arm64-v8a/libavcodec.so | grep -E "SONAME|NEEDED"
+          readelf -d android/app/src/main/jniLibs/arm64-v8a/libavutil.so | grep -E "SONAME|NEEDED"
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libav*.so
+
+      - name: Cache Precompiled SPIR-V Shaders
+        id: cache-spirv
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/assets/share
+          key: spirv-v2-${{ hashFiles('share/*.bin', 'sdk/runtime/gpu/shaders.cpp', 'sdk/runtime/gpu/recipes.cpp', 'sdk/runtime/gpu/xenos_format.cpp', 'android/tools/precompile_spirv.cpp') }}
+
+      - name: Precompile SPIR-V Shaders with Linux DXC
+        if: steps.cache-spirv.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/assets/share /tmp/dxc /tmp/precomp
+          cp share/microcode_all.bin share/recipes_all.bin android/app/src/main/assets/share/
+          DXC_URL=$(curl -fsSL https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest \
+            | python3 -c "import json,sys; d=json.load(sys.stdin); print(next(a['browser_download_url'] for a in d['assets'] if 'linux_dxc' in a['name'] and a['name'].endswith('.tar.gz')))")
+          echo "Downloading DXC from $DXC_URL"
+          curl -fSL --retry 3 "$DXC_URL" | tar -xz -C /tmp/dxc
+          DXC_BIN=$(find /tmp/dxc -type f -name dxc | head -n 1)
+          chmod +x "$DXC_BIN"
+          export LD_LIBRARY_PATH="$(dirname "$DXC_BIN")/../lib:${LD_LIBRARY_PATH:-}"
+          g++ -std=c++20 -O2 -w \
+            -I sdk/runtime -I android/app/src/main/cpp/android_compat -I sdk/harness/compat \
+            android/tools/precompile_spirv.cpp \
+            sdk/runtime/gpu/shaders.cpp \
+            sdk/runtime/gpu/recipes.cpp \
+            sdk/runtime/gpu/xenos_format.cpp \
+            -pthread -o /tmp/precomp/precompile_spirv
+          /tmp/precomp/precompile_spirv share sdk/runtime/gpu/vulkan.cpp "$DXC_BIN" android/app/src/main/assets/share/shaders_spirv.bin
+          ls -lh android/app/src/main/assets/share/
+
       - name: Compile default.xex into libdarkness_code.so (if URL provided)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.default_xex_url != '' }}
         env:

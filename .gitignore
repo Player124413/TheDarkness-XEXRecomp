@@ -33,3 +33,9 @@ settings.toml
 .local
 __pycache__/
 *.pyc
+
+# Android generated / third-party / CI-bundled artifacts
+/android/app/src/main/cpp/generated_symbols/
+/android/app/src/main/assets/share/
+/android/app/src/main/jniLibs/arm64-v8a/libav*.so
+/third_party/

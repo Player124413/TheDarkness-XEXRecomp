@@ -113,13 +113,156 @@ void LoadInstanceFunctions(VkInstance instance) {
 #undef VK_LOAD_INSTANCE
 }
 
+#ifdef __ANDROID__
+namespace {
+
+VkPipelineStageFlags Stage2To1(VkPipelineStageFlags2 s) {
+    if (!s) return VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    VkPipelineStageFlags out = 0;
+    if (s & VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) out |= VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    if (s & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) out |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+    if (s & VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT) out |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+    if (s & VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT) out |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+    if (s & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) out |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    if (s & VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT) out |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+    if (s & VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT) out |= VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    if (s & VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT) out |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    if (s & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) out |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (s & (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+             VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT))
+        out |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (s & VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) out |= VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    if (s & VK_PIPELINE_STAGE_2_HOST_BIT) out |= VK_PIPELINE_STAGE_HOST_BIT;
+    if (s & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) out |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+    if (s & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) out |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    return out ? out : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+}
+
+VkAccessFlags Access2To1(VkAccessFlags2 a) {
+    return VkAccessFlags(a & 0x0000FFFFull);
+}
+
+VKAPI_ATTR void VKAPI_CALL AndroidPipelineBarrier2Fallback(VkCommandBuffer cmd, const VkDependencyInfo* info) {
+    if (!info || !vkCmdPipelineBarrier) return;
+    VkPipelineStageFlags src_stage = 0, dst_stage = 0;
+    std::vector<VkMemoryBarrier> mb(info->memoryBarrierCount);
+    for (uint32_t i = 0; i < info->memoryBarrierCount; i++) {
+        src_stage |= Stage2To1(info->pMemoryBarriers[i].srcStageMask);
+        dst_stage |= Stage2To1(info->pMemoryBarriers[i].dstStageMask);
+        mb[i] = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                 Access2To1(info->pMemoryBarriers[i].srcAccessMask),
+                 Access2To1(info->pMemoryBarriers[i].dstAccessMask)};
+    }
+    std::vector<VkBufferMemoryBarrier> bb(info->bufferMemoryBarrierCount);
+    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; i++) {
+        const auto& b = info->pBufferMemoryBarriers[i];
+        src_stage |= Stage2To1(b.srcStageMask);
+        dst_stage |= Stage2To1(b.dstStageMask);
+        bb[i] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+                 Access2To1(b.srcAccessMask), Access2To1(b.dstAccessMask),
+                 b.srcQueueFamilyIndex, b.dstQueueFamilyIndex, b.buffer, b.offset, b.size};
+    }
+    std::vector<VkImageMemoryBarrier> ib(info->imageMemoryBarrierCount);
+    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
+        const auto& b = info->pImageMemoryBarriers[i];
+        src_stage |= Stage2To1(b.srcStageMask);
+        dst_stage |= Stage2To1(b.dstStageMask);
+        ib[i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                 Access2To1(b.srcAccessMask), Access2To1(b.dstAccessMask),
+                 b.oldLayout, b.newLayout,
+                 b.srcQueueFamilyIndex, b.dstQueueFamilyIndex, b.image, b.subresourceRange};
+    }
+    if (!src_stage) src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    if (!dst_stage) dst_stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    vkCmdPipelineBarrier(cmd, src_stage, dst_stage, info->dependencyFlags,
+                         uint32_t(mb.size()), mb.data(),
+                         uint32_t(bb.size()), bb.data(),
+                         uint32_t(ib.size()), ib.data());
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL AndroidQueueSubmit2Fallback(VkQueue q, uint32_t count,
+                                                         const VkSubmitInfo2* submits, VkFence fence) {
+    if (!vkQueueSubmit) return VK_ERROR_FEATURE_NOT_PRESENT;
+    std::vector<VkSubmitInfo> si(count);
+    std::vector<VkTimelineSemaphoreSubmitInfo> tsi(count);
+    std::vector<std::vector<VkSemaphore>> wait_s(count), sig_s(count);
+    std::vector<std::vector<VkPipelineStageFlags>> wait_stages(count);
+    std::vector<std::vector<uint64_t>> wait_v(count), sig_v(count);
+    std::vector<std::vector<VkCommandBuffer>> cmds(count);
+    for (uint32_t i = 0; i < count; i++) {
+        const auto& src = submits[i];
+        wait_s[i].resize(src.waitSemaphoreInfoCount);
+        wait_stages[i].resize(src.waitSemaphoreInfoCount);
+        wait_v[i].resize(src.waitSemaphoreInfoCount);
+        for (uint32_t j = 0; j < src.waitSemaphoreInfoCount; j++) {
+            wait_s[i][j] = src.pWaitSemaphoreInfos[j].semaphore;
+            wait_stages[i][j] = Stage2To1(src.pWaitSemaphoreInfos[j].stageMask);
+            wait_v[i][j] = src.pWaitSemaphoreInfos[j].value;
+        }
+        sig_s[i].resize(src.signalSemaphoreInfoCount);
+        sig_v[i].resize(src.signalSemaphoreInfoCount);
+        for (uint32_t j = 0; j < src.signalSemaphoreInfoCount; j++) {
+            sig_s[i][j] = src.pSignalSemaphoreInfos[j].semaphore;
+            sig_v[i][j] = src.pSignalSemaphoreInfos[j].value;
+        }
+        cmds[i].resize(src.commandBufferInfoCount);
+        for (uint32_t j = 0; j < src.commandBufferInfoCount; j++) {
+            cmds[i][j] = src.pCommandBufferInfos[j].commandBuffer;
+        }
+        tsi[i] = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        tsi[i].waitSemaphoreValueCount = uint32_t(wait_v[i].size());
+        tsi[i].pWaitSemaphoreValues = wait_v[i].data();
+        tsi[i].signalSemaphoreValueCount = uint32_t(sig_v[i].size());
+        tsi[i].pSignalSemaphoreValues = sig_v[i].data();
+        si[i] = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &tsi[i]};
+        si[i].waitSemaphoreCount = uint32_t(wait_s[i].size());
+        si[i].pWaitSemaphores = wait_s[i].data();
+        si[i].pWaitDstStageMask = wait_stages[i].data();
+        si[i].commandBufferCount = uint32_t(cmds[i].size());
+        si[i].pCommandBuffers = cmds[i].data();
+        si[i].signalSemaphoreCount = uint32_t(sig_s[i].size());
+        si[i].pSignalSemaphores = sig_s[i].data();
+    }
+    return vkQueueSubmit(q, count, si.data(), fence);
+}
+
+bool OptionalOnAndroid(const char* name) {
+    // Allow fallback KHR / 1.0 adapters and optional dynamic-state-1.3 functions on Vulkan 1.1/1.2 mobile drivers
+    static const char* const kOptional[] = {
+        "vkQueueSubmit2", "vkCmdPipelineBarrier2", "vkCmdBeginRendering", "vkCmdEndRendering",
+        "vkWaitSemaphores", "vkGetSemaphoreCounterValue", "vkCmdPushDescriptorSetKHR",
+        "vkCmdSetPrimitiveTopology", "vkCmdSetPrimitiveRestartEnable", "vkCmdSetCullMode",
+        "vkCmdSetFrontFace", "vkCmdSetDepthTestEnable", "vkCmdSetDepthWriteEnable",
+        "vkCmdSetDepthCompareOp", "vkCmdSetStencilTestEnable", "vkCmdSetStencilOp",
+        "vkCmdSetDepthBiasEnable", "vkGetBufferDeviceAddress",
+    };
+    for (const char* o : kOptional) {
+        if (std::strcmp(name, o) == 0) return true;
+    }
+    return false;
+}
+
+}  // namespace
+#endif
+
 const char* LoadDeviceFunctions(VkDevice device) {
     const char* missing = nullptr;
+#ifdef __ANDROID__
+#define VK_LOAD_DEVICE(name)                                                               \
+    name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name));               \
+    if (!name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name "KHR")); \
+    if (!name && !OptionalOnAndroid(#name) && !missing) missing = #name;
+    VK_DEVICE_FUNCTIONS(VK_LOAD_DEVICE)
+#undef VK_LOAD_DEVICE
+    if (!vkCmdPipelineBarrier2) vkCmdPipelineBarrier2 = AndroidPipelineBarrier2Fallback;
+    if (!vkQueueSubmit2) vkQueueSubmit2 = AndroidQueueSubmit2Fallback;
+#else
 #define VK_LOAD_DEVICE(name)                                                  \
     name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name)); \
     if (!name && !missing) missing = #name;
     VK_DEVICE_FUNCTIONS(VK_LOAD_DEVICE)
 #undef VK_LOAD_DEVICE
+#endif
 #define VK_LOAD_OPTIONAL(name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name));
     VK_OPTIONAL_DEVICE_FUNCTIONS(VK_LOAD_OPTIONAL)
 #undef VK_LOAD_OPTIONAL
