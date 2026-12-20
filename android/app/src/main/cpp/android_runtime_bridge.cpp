@@ -64,6 +64,7 @@ namespace menu {
 bool Message(void*, uint32_t, uintptr_t, intptr_t, intptr_t*) { return false; }
 void Ui(double) {}
 void Pad(int, input::Pad&) {}
+bool Open() { return false; }
 }  // namespace menu
 
 namespace gpu {

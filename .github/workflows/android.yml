@@ -72,7 +72,9 @@ jobs:
           python3 android/tools/gen_image_symbols.py \
             --config config/game.toml \
             --xdk sdk/xdk \
-            --out android/app/src/main/cpp/generated_symbols/image_symbols.h
+            --out android/app/src/main/cpp/generated_symbols/image_symbols.h \
+            --bodies-out android/app/src/main/cpp/generated_symbols/host_bodies_android.cpp \
+            --scan src sdk/runtime
 
       - name: Compile default.xex into libdarkness_code.so (if URL provided)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.default_xex_url != '' }}

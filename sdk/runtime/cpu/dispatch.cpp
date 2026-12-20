@@ -47,6 +47,7 @@
 namespace {
 
 std::vector<PPCFunc*> g_table;  // one slot per code word
+std::vector<PPCFunc*> g_body_table;  // one slot per code word: original recompiled body
 std::vector<PPCFunc*> g_imports;
 uint32_t g_lo = 0;
 uint32_t g_hi = 0;
@@ -256,9 +257,14 @@ void Init() {
         return;
     }
     g_table.assign((g_hi - g_lo) / 4, nullptr);
+    g_body_table.assign((g_hi - g_lo) / 4, nullptr);
     size_t n = 0;
     for (const PPCFuncMapping* m = g_mappings; m->host; m++, n++) {
-        if (InCode(m->guest)) g_table[(m->guest - g_lo) / 4] = m->host;
+        if (InCode(m->guest)) {
+            size_t slot = (m->guest - g_lo) / 4;
+            g_table[slot] = m->host;
+            g_body_table[slot] = m->body;
+        }
 #ifdef _WIN32
         // the recompiler stored and reloaded around calls to it by what the body touches
         if (g_exact[n] && m->host != m->body) {
@@ -280,6 +286,11 @@ uint32_t g_layout[kMaxLayoutKeys] = {};
 PPCFunc* Find(uint32_t guest) {
     if (!InCode(guest) || (guest & 3)) return nullptr;
     return g_table[(guest - g_lo) / 4];
+}
+
+PPCFunc* FindBody(uint32_t guest) {
+    if (!InCode(guest) || (guest & 3)) return nullptr;
+    return g_body_table[(guest - g_lo) / 4];
 }
 
 uint32_t HostThunk(PPCFunc* fn) {
