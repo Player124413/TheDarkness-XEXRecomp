@@ -16,9 +16,11 @@
 #include <filesystem>
 #include <thread>
 
+namespace kernel {
 void android_perf_pin_guest(uint8_t core) {
     android_perf::PinGuestThread(core);
 }
+}  // namespace kernel
 
 namespace audio {
 
@@ -57,6 +59,7 @@ bool MusicMessage(uint32_t, uint32_t, uint32_t& result) {
     result = 0;
     return false;
 }
+void ListUserPlaylists(Enumerator&, uint32_t) {}
 }  // namespace xam
 
 namespace menu {
