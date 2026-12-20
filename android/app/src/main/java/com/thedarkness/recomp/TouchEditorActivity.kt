@@ -127,7 +127,7 @@ class TouchEditorActivity : AppCompatActivity(), TouchControlsView.SelectionList
         topBar.addView(space(6))
         topBar.addView(makeChipBtn(getString(R.string.editor_import)) {
             val input = EditText(this).apply {
-                hint = "Paste layout JSON..."
+                setHint("Paste layout JSON...")
                 setTextColor(Color.WHITE)
                 minLines = 4
             }
