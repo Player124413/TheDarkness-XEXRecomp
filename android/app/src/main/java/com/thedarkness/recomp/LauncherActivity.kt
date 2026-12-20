@@ -45,21 +45,6 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private val pickCodeSo = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) {
-            try {
-                val outFile = File(filesDir, "libdarkness_code.so")
-                contentResolver.openInputStream(uri)?.use { input ->
-                    outFile.outputStream().use { output -> input.copyTo(output) }
-                }
-                Toast.makeText(this, "Imported libdarkness_code.so (${outFile.length() / 1024} KB)", Toast.LENGTH_LONG).show()
-                refreshStatus()
-            } catch (e: Exception) {
-                Toast.makeText(this, "Import failed: ${e.message}", Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = SettingsStore(this)
@@ -219,14 +204,6 @@ class LauncherActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             background = roundBg("#242434", "#3E3E56", 8)
             setOnClickListener { pickGameFolder.launch(null) }
-        })
-        btnRow.addView(spaceH(8))
-        btnRow.addView(Button(this).apply {
-            text = getString(R.string.import_code)
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#E8A838"))
-            background = roundBg("#242434", "#5A4420", 8)
-            setOnClickListener { pickCodeSo.launch(arrayOf("*/*")) }
         })
         btnRow.addView(spaceH(8))
         btnRow.addView(Button(this).apply {

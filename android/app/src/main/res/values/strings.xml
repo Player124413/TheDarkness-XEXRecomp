@@ -5,7 +5,6 @@
     <string name="play">PLAY</string>
     <string name="edit_controls">EDIT CONTROLS</string>
     <string name="import_game">IMPORT GAME FILES</string>
-    <string name="import_code">IMPORT libdarkness_code.so</string>
     <string name="section_files">Game Files</string>
     <string name="section_performance">Performance &amp; 60 FPS Optimizer</string>
     <string name="section_controls">Touch Controls &amp; Input</string>

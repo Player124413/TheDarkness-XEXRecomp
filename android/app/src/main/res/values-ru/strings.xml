@@ -5,7 +5,6 @@
     <string name="play">ИГРАТЬ</string>
     <string name="edit_controls">НАСТРОИТЬ КНОПКИ</string>
     <string name="import_game">ВЫБРАТЬ ФАЙЛЫ ИГРЫ</string>
-    <string name="import_code">ИМПОРТ libdarkness_code.so</string>
     <string name="section_files">Файлы игры</string>
     <string name="section_performance">Оптимизация и 60 FPS</string>
     <string name="section_controls">Сенсорное управление и ввод</string>
