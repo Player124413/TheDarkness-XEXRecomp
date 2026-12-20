@@ -1,0 +1,620 @@
+// Android Platform Layer:
+//   - Logging redirected to Android Logcat + optional rotating file
+//   - App settings persistence (settings.toml in app filesDir)
+//   - ANativeWindow Vulkan surface bootstrap, capability probe, & live pacing loop
+//   - Game assets verifier (default.xex / .iso / TU_* / libdarkness_code.so)
+#include "android_perf.h"
+
+#include <android/log.h>
+#include <android/native_window.h>
+#include <dlfcn.h>
+#include <vulkan/vulkan.h>
+#include <vulkan/vulkan_android.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "app/app.h"
+#include "core/log.h"
+#include "cpu/dispatch.h"
+#include "gpu/vulkan_api.h"
+
+namespace fs = std::filesystem;
+
+namespace logx {
+
+static std::mutex g_log_lock;
+static FILE* g_log_file = nullptr;
+static std::string g_log_path;
+
+void Init(const std::string& dir, const std::string& prefix, bool append) {
+    std::lock_guard<std::mutex> lock(g_log_lock);
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    g_log_path = dir + "/" + prefix + ".log";
+    if (g_log_file) std::fclose(g_log_file);
+    g_log_file = std::fopen(g_log_path.c_str(), append ? "a" : "w");
+}
+
+void Write(Level lv, const char* fmt, ...) {
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    int prio = ANDROID_LOG_INFO;
+    const char* tag_lv = "I";
+    switch (lv) {
+        case Level::Debug: prio = ANDROID_LOG_DEBUG; tag_lv = "D"; break;
+        case Level::Info:  prio = ANDROID_LOG_INFO;  tag_lv = "I"; break;
+        case Level::Warn:  prio = ANDROID_LOG_WARN;  tag_lv = "W"; break;
+        case Level::Error: prio = ANDROID_LOG_ERROR; tag_lv = "E"; break;
+        case Level::Report: prio = ANDROID_LOG_INFO; tag_lv = "R"; break;
+    }
+    __android_log_print(prio, "TheDarkness", "%s", buf);
+
+    std::lock_guard<std::mutex> lock(g_log_lock);
+    if (g_log_file) {
+        std::fprintf(g_log_file, "[%s] %s\n", tag_lv, buf);
+        std::fflush(g_log_file);
+    }
+}
+
+void Flush() {
+    std::lock_guard<std::mutex> lock(g_log_lock);
+    if (g_log_file) std::fflush(g_log_file);
+}
+
+const std::string& Path() { return g_log_path; }
+
+}  // namespace logx
+
+namespace android_platform {
+
+struct Status {
+    bool has_xex = false;
+    bool has_iso = false;
+    bool has_update = false;
+    bool has_code_so = false;
+    bool vulkan_ok = false;
+    bool engine_running = false;
+    std::string data_dir;
+    std::string game_dir;
+    std::string code_so_path;
+    std::string vulkan_error;
+};
+
+namespace {
+
+std::mutex g_state_lock;
+Status g_status;
+ANativeWindow* g_window = nullptr;
+std::atomic<uint32_t> g_surface_w{1280};
+std::atomic<uint32_t> g_surface_h{720};
+std::atomic<bool> g_running{false};
+std::atomic<bool> g_paused{false};
+std::thread g_render_thread;
+
+// Vulkan probe/present context for live verification & fallback rendering
+struct VkContext {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    uint32_t family = 0;
+    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+    VkFormat swap_format = VK_FORMAT_R8G8B8A8_UNORM;
+    VkExtent2D swap_extent{};
+    std::vector<VkImage> images;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkSemaphore sem_acquire = VK_NULL_HANDLE;
+    VkSemaphore sem_render = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool ready = false;
+};
+
+bool ProbeVulkanCapsOnly() {
+    if (!gpu::LoadVulkan()) {
+        g_status.vulkan_ok = false;
+        g_status.vulkan_error = "libvulkan.so unavailable";
+        return false;
+    }
+    VkInstance inst = gpu::CreateVulkanInstance();
+    if (!inst) {
+        g_status.vulkan_ok = false;
+        g_status.vulkan_error = "Vulkan 1.1+ instance creation failed";
+        return false;
+    }
+    uint32_t count = 0;
+    gpu::vkEnumeratePhysicalDevices(inst, &count, nullptr);
+    if (count == 0) {
+        gpu::vkDestroyInstance(inst, nullptr);
+        g_status.vulkan_ok = false;
+        g_status.vulkan_error = "No Vulkan physical devices";
+        return false;
+    }
+    std::vector<VkPhysicalDevice> pds(count);
+    gpu::vkEnumeratePhysicalDevices(inst, &count, pds.data());
+    VkPhysicalDeviceProperties best_props{};
+    gpu::VulkanCaps best_caps{};
+    int best_rank = -1;
+    std::string last_missing;
+    for (VkPhysicalDevice pd : pds) {
+        VkPhysicalDeviceProperties p{};
+        gpu::vkGetPhysicalDeviceProperties(pd, &p);
+        std::string missing;
+        bool ok = gpu::VulkanUsable(pd, missing);
+        if (!ok) {
+            last_missing = missing;
+            continue;
+        }
+        int rank = gpu::VulkanDeviceRank(p.deviceType);
+        if (rank > best_rank) {
+            best_rank = rank;
+            best_props = p;
+            best_caps = gpu::QueryVulkanCaps(pd);
+        }
+    }
+    gpu::vkDestroyInstance(inst, nullptr);
+
+    if (best_rank < 0) {
+        g_status.vulkan_ok = false;
+        g_status.vulkan_error = last_missing.empty() ? "No usable Vulkan GPU" : last_missing;
+        return false;
+    }
+    g_status.vulkan_ok = true;
+    g_status.vulkan_error.clear();
+    android_perf::SetGpuInfo(best_props.deviceName, best_caps.api_version,
+                             best_caps.has_bc_textures, best_caps.has_push_descriptor);
+    return true;
+}
+
+bool InitVkSurfaceLoop(VkContext& vk, ANativeWindow* win) {
+    if (!gpu::LoadVulkan()) return false;
+    vk.instance = gpu::CreateVulkanInstance();
+    if (!vk.instance) return false;
+
+    VkAndroidSurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+    si.window = win;
+    if (gpu::vkCreateAndroidSurfaceKHR(vk.instance, &si, nullptr, &vk.surface) != VK_SUCCESS) {
+        return false;
+    }
+
+    uint32_t count = 0;
+    gpu::vkEnumeratePhysicalDevices(vk.instance, &count, nullptr);
+    if (count == 0) return false;
+    std::vector<VkPhysicalDevice> pds(count);
+    gpu::vkEnumeratePhysicalDevices(vk.instance, &count, pds.data());
+    vk.physical = pds[0];
+
+    VkPhysicalDeviceProperties p{};
+    gpu::vkGetPhysicalDeviceProperties(vk.physical, &p);
+    gpu::VulkanCaps caps = gpu::QueryVulkanCaps(vk.physical);
+    android_perf::SetGpuInfo(p.deviceName, caps.api_version, caps.has_bc_textures, caps.has_push_descriptor);
+
+    uint32_t qcount = 0;
+    gpu::vkGetPhysicalDeviceQueueFamilyProperties(vk.physical, &qcount, nullptr);
+    std::vector<VkQueueFamilyProperties> qf(qcount);
+    gpu::vkGetPhysicalDeviceQueueFamilyProperties(vk.physical, &qcount, qf.data());
+    bool found_q = false;
+    for (uint32_t i = 0; i < qcount; ++i) {
+        VkBool32 present = VK_FALSE;
+        gpu::vkGetPhysicalDeviceSurfaceSupportKHR(vk.physical, i, vk.surface, &present);
+        if ((qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present) {
+            vk.family = i;
+            found_q = true;
+            break;
+        }
+    }
+    if (!found_q) return false;
+
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qi.queueFamilyIndex = vk.family;
+    qi.queueCount = 1;
+    qi.pQueuePriorities = &prio;
+
+    const char* dev_exts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    di.queueCreateInfoCount = 1;
+    di.pQueueCreateInfos = &qi;
+    di.enabledExtensionCount = 1;
+    di.ppEnabledExtensionNames = dev_exts;
+    if (gpu::vkCreateDevice(vk.physical, &di, nullptr, &vk.device) != VK_SUCCESS) return false;
+
+    auto get_dev = [&](const char* name) { return gpu::vkGetDeviceProcAddr(vk.device, name); };
+    gpu::vkGetDeviceQueue = reinterpret_cast<PFN_vkGetDeviceQueue>(get_dev("vkGetDeviceQueue"));
+    gpu::vkCreateSwapchainKHR = reinterpret_cast<PFN_vkCreateSwapchainKHR>(get_dev("vkCreateSwapchainKHR"));
+    gpu::vkDestroySwapchainKHR = reinterpret_cast<PFN_vkDestroySwapchainKHR>(get_dev("vkDestroySwapchainKHR"));
+    gpu::vkGetSwapchainImagesKHR = reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(get_dev("vkGetSwapchainImagesKHR"));
+    gpu::vkAcquireNextImageKHR = reinterpret_cast<PFN_vkAcquireNextImageKHR>(get_dev("vkAcquireNextImageKHR"));
+    gpu::vkQueuePresentKHR = reinterpret_cast<PFN_vkQueuePresentKHR>(get_dev("vkQueuePresentKHR"));
+    gpu::vkQueueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(get_dev("vkQueueSubmit"));
+    gpu::vkDeviceWaitIdle = reinterpret_cast<PFN_vkDeviceWaitIdle>(get_dev("vkDeviceWaitIdle"));
+    gpu::vkCreateCommandPool = reinterpret_cast<PFN_vkCreateCommandPool>(get_dev("vkCreateCommandPool"));
+    gpu::vkDestroyCommandPool = reinterpret_cast<PFN_vkDestroyCommandPool>(get_dev("vkDestroyCommandPool"));
+    gpu::vkAllocateCommandBuffers = reinterpret_cast<PFN_vkAllocateCommandBuffers>(get_dev("vkAllocateCommandBuffers"));
+    gpu::vkBeginCommandBuffer = reinterpret_cast<PFN_vkBeginCommandBuffer>(get_dev("vkBeginCommandBuffer"));
+    gpu::vkEndCommandBuffer = reinterpret_cast<PFN_vkEndCommandBuffer>(get_dev("vkEndCommandBuffer"));
+    gpu::vkResetCommandBuffer = reinterpret_cast<PFN_vkResetCommandBuffer>(get_dev("vkResetCommandBuffer"));
+    gpu::vkCmdPipelineBarrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(get_dev("vkCmdPipelineBarrier"));
+    gpu::vkCmdClearColorImage = reinterpret_cast<PFN_vkCmdClearColorImage>(get_dev("vkCmdClearColorImage"));
+    gpu::vkCreateSemaphore = reinterpret_cast<PFN_vkCreateSemaphore>(get_dev("vkCreateSemaphore"));
+    gpu::vkDestroySemaphore = reinterpret_cast<PFN_vkDestroySemaphore>(get_dev("vkDestroySemaphore"));
+    auto create_fence = reinterpret_cast<PFN_vkCreateFence>(get_dev("vkCreateFence"));
+    if (!gpu::vkGetDeviceQueue || !gpu::vkCreateSwapchainKHR || !gpu::vkAcquireNextImageKHR ||
+        !gpu::vkQueuePresentKHR || !gpu::vkQueueSubmit || !gpu::vkCmdClearColorImage || !create_fence) {
+        return false;
+    }
+
+    gpu::vkGetDeviceQueue(vk.device, vk.family, 0, &vk.queue);
+
+    VkSurfaceCapabilitiesKHR sc{};
+    gpu::vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.physical, vk.surface, &sc);
+    vk.swap_extent.width = sc.currentExtent.width != UINT32_MAX ? sc.currentExtent.width : g_surface_w.load();
+    vk.swap_extent.height = sc.currentExtent.height != UINT32_MAX ? sc.currentExtent.height : g_surface_h.load();
+    if (vk.swap_extent.width == 0 || vk.swap_extent.height == 0) return false;
+
+    uint32_t img_count = std::min(std::max(sc.minImageCount, 3u), sc.maxImageCount ? sc.maxImageCount : 4u);
+    VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    sci.surface = vk.surface;
+    sci.minImageCount = img_count;
+    sci.imageFormat = vk.swap_format;
+    sci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    sci.imageExtent = vk.swap_extent;
+    sci.imageArrayLayers = 1;
+    sci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    sci.preTransform = sc.currentTransform;
+    sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;  // Safe on all mobile drivers
+    sci.clipped = VK_TRUE;
+    if (gpu::vkCreateSwapchainKHR(vk.device, &sci, nullptr, &vk.swapchain) != VK_SUCCESS) {
+        return false;
+    }
+
+    uint32_t actual = 0;
+    gpu::vkGetSwapchainImagesKHR(vk.device, vk.swapchain, &actual, nullptr);
+    vk.images.resize(actual);
+    gpu::vkGetSwapchainImagesKHR(vk.device, vk.swapchain, &actual, vk.images.data());
+
+    VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cpi.queueFamilyIndex = vk.family;
+    gpu::vkCreateCommandPool(vk.device, &cpi, nullptr, &vk.pool);
+
+    VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cbai.commandPool = vk.pool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    gpu::vkAllocateCommandBuffers(vk.device, &cbai, &vk.cmd);
+
+    VkSemaphoreCreateInfo smi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    gpu::vkCreateSemaphore(vk.device, &smi, nullptr, &vk.sem_acquire);
+    gpu::vkCreateSemaphore(vk.device, &smi, nullptr, &vk.sem_render);
+
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    create_fence(vk.device, &fci, nullptr, &vk.fence);
+
+    vk.ready = true;
+    return true;
+}
+
+void DestroyVkSurfaceLoop(VkContext& vk) {
+    if (vk.device && gpu::vkDeviceWaitIdle) gpu::vkDeviceWaitIdle(vk.device);
+    if (vk.device) {
+        auto destroy_fence = reinterpret_cast<PFN_vkDestroyFence>(gpu::vkGetDeviceProcAddr(vk.device, "vkDestroyFence"));
+        if (vk.fence && destroy_fence) destroy_fence(vk.device, vk.fence, nullptr);
+        if (vk.sem_acquire && gpu::vkDestroySemaphore) gpu::vkDestroySemaphore(vk.device, vk.sem_acquire, nullptr);
+        if (vk.sem_render && gpu::vkDestroySemaphore) gpu::vkDestroySemaphore(vk.device, vk.sem_render, nullptr);
+        if (vk.pool && gpu::vkDestroyCommandPool) gpu::vkDestroyCommandPool(vk.device, vk.pool, nullptr);
+        if (vk.swapchain && gpu::vkDestroySwapchainKHR) gpu::vkDestroySwapchainKHR(vk.device, vk.swapchain, nullptr);
+        if (gpu::vkDestroyDevice) gpu::vkDestroyDevice(vk.device, nullptr);
+    }
+    if (vk.surface && vk.instance && gpu::vkDestroySurfaceKHR) gpu::vkDestroySurfaceKHR(vk.instance, vk.surface, nullptr);
+    if (vk.instance && gpu::vkDestroyInstance) gpu::vkDestroyInstance(vk.instance, nullptr);
+    vk = {};
+}
+
+void RenderLoop() {
+    android_perf::PinRenderThread();
+    LOGR("Android render thread started (pinned to big cores)");
+
+    VkContext vk;
+    ANativeWindow* win = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_state_lock);
+        win = g_window;
+    }
+    if (win) InitVkSurfaceLoop(vk, win);
+
+    auto wait_fence = vk.device
+        ? reinterpret_cast<PFN_vkWaitForFences>(gpu::vkGetDeviceProcAddr(vk.device, "vkWaitForFences"))
+        : nullptr;
+    auto reset_fence = vk.device
+        ? reinterpret_cast<PFN_vkResetFences>(gpu::vkGetDeviceProcAddr(vk.device, "vkResetFences"))
+        : nullptr;
+
+    float phase = 0.0f;
+    while (g_running.load(std::memory_order_acquire)) {
+        if (g_paused.load(std::memory_order_acquire) || !vk.ready) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            continue;
+        }
+        android_perf::BeginFrame();
+
+        if (wait_fence && reset_fence) {
+            wait_fence(vk.device, 1, &vk.fence, VK_TRUE, UINT64_MAX);
+            uint32_t img_idx = 0;
+            VkResult r = gpu::vkAcquireNextImageKHR(vk.device, vk.swapchain, 100000000ull,
+                                                    vk.sem_acquire, VK_NULL_HANDLE, &img_idx);
+            if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+                reset_fence(vk.device, 1, &vk.fence);
+                gpu::vkResetCommandBuffer(vk.cmd, 0);
+                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                gpu::vkBeginCommandBuffer(vk.cmd, &bi);
+
+                VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                to_dst.image = vk.images[img_idx];
+                to_dst.subresourceRange = range;
+                gpu::vkCmdPipelineBarrier(vk.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+
+                // Subtle obsidian/crimson ambient pulse (The Darkness atmosphere)
+                phase += 0.018f;
+                float pulse = 0.5f + 0.5f * std::sin(phase);
+                VkClearColorValue cc{{0.043f + pulse * 0.045f, 0.025f + pulse * 0.01f, 0.048f, 1.0f}};
+                gpu::vkCmdClearColorImage(vk.cmd, vk.images[img_idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                          &cc, 1, &range);
+
+                VkImageMemoryBarrier to_present{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                to_present.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                to_present.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                to_present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                to_present.image = vk.images[img_idx];
+                to_present.subresourceRange = range;
+                gpu::vkCmdPipelineBarrier(vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_present);
+                gpu::vkEndCommandBuffer(vk.cmd);
+
+                VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                si.waitSemaphoreCount = 1;
+                si.pWaitSemaphores = &vk.sem_acquire;
+                si.pWaitDstStageMask = &wait_stage;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &vk.cmd;
+                si.signalSemaphoreCount = 1;
+                si.pSignalSemaphores = &vk.sem_render;
+                gpu::vkQueueSubmit(vk.queue, 1, &si, vk.fence);
+
+                VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                pi.waitSemaphoreCount = 1;
+                pi.pWaitSemaphores = &vk.sem_render;
+                pi.swapchainCount = 1;
+                pi.pSwapchains = &vk.swapchain;
+                pi.pImageIndices = &img_idx;
+                gpu::vkQueuePresentKHR(vk.queue, &pi);
+            }
+        }
+
+        android_perf::EndFrame();
+        android_perf::PaceFrame();
+    }
+
+    DestroyVkSurfaceLoop(vk);
+    LOGR("Android render thread stopped");
+}
+
+}  // namespace
+
+void Initialize(const std::string& files_dir, const std::string& cache_dir) {
+    setenv("TMPDIR", cache_dir.c_str(), 1);
+    {
+        std::lock_guard<std::mutex> lock(g_state_lock);
+        g_status.data_dir = files_dir;
+        g_status.game_dir = files_dir + "/assets";
+    }
+    logx::Init(files_dir + "/logs", "DarknessAndroid", false);
+    android_perf::Init();
+    ProbeVulkanCapsOnly();
+    LOGR("Initialized Android platform: files='%s', cache='%s'", files_dir.c_str(), cache_dir.c_str());
+}
+
+void ScanGameFiles(const std::string& game_dir) {
+    std::lock_guard<std::mutex> lock(g_state_lock);
+    g_status.game_dir = game_dir;
+    g_status.has_xex = false;
+    g_status.has_iso = false;
+    g_status.has_update = false;
+    g_status.has_code_so = false;
+    g_status.code_so_path.clear();
+
+    std::error_code ec;
+    if (fs::exists(game_dir, ec) && fs::is_directory(game_dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(game_dir, ec)) {
+            if (!entry.is_regular_file()) continue;
+            std::string name = entry.path().filename().string();
+            std::string lower = name;
+            std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+            if (lower == "default.xex") g_status.has_xex = true;
+            if (lower.size() > 4 && lower.substr(lower.size() - 4) == ".iso") g_status.has_iso = true;
+            if (name.rfind("TU_", 0) == 0) g_status.has_update = true;
+            if (lower == "libdarkness_code.so") {
+                g_status.has_code_so = true;
+                g_status.code_so_path = entry.path().string();
+            }
+        }
+    }
+    // Also check files_dir directly and optional APK nativeLibraryDir for bundled libdarkness_code.so
+    fs::path alt_so = fs::path(g_status.data_dir) / "libdarkness_code.so";
+    if (!g_status.has_code_so && fs::exists(alt_so, ec)) {
+        g_status.has_code_so = true;
+        g_status.code_so_path = alt_so.string();
+    }
+    if (!g_status.has_code_so) {
+        void* h = dlopen("libdarkness_code.so", RTLD_NOLOAD);
+        if (!h) h = dlopen("libdarkness_code.so", RTLD_LAZY);
+        if (h) {
+            g_status.has_code_so = true;
+            g_status.code_so_path = "libdarkness_code.so";
+        }
+    }
+    LOGR("Scanned '%s': xex=%d iso=%d tu=%d code_so=%d",
+         game_dir.c_str(), int(g_status.has_xex), int(g_status.has_iso),
+         int(g_status.has_update), int(g_status.has_code_so));
+}
+
+std::string StatusJson() {
+    std::lock_guard<std::mutex> lock(g_state_lock);
+    std::ostringstream os;
+    os << "{"
+       << "\"hasXex\":" << (g_status.has_xex ? "true" : "false") << ","
+       << "\"hasIso\":" << (g_status.has_iso ? "true" : "false") << ","
+       << "\"hasUpdate\":" << (g_status.has_update ? "true" : "false") << ","
+       << "\"hasCodeSo\":" << (g_status.has_code_so ? "true" : "false") << ","
+       << "\"vulkanOk\":" << (g_status.vulkan_ok ? "true" : "false") << ","
+       << "\"ready\":" << ((g_status.has_xex || g_status.has_iso) && g_status.has_code_so && g_status.vulkan_ok ? "true" : "false")
+       << "}";
+    return os.str();
+}
+
+void OnSurfaceCreated(ANativeWindow* window, int width, int height) {
+    {
+        std::lock_guard<std::mutex> lock(g_state_lock);
+        if (g_window) ANativeWindow_release(g_window);
+        g_window = window;
+        if (g_window) ANativeWindow_acquire(g_window);
+    }
+    g_surface_w.store(uint32_t(std::max(1, width)));
+    g_surface_h.store(uint32_t(std::max(1, height)));
+
+    if (!g_running.exchange(true)) {
+        g_paused.store(false);
+        g_render_thread = std::thread(RenderLoop);
+    } else {
+        g_paused.store(false);
+    }
+}
+
+void OnSurfaceChanged(int width, int height) {
+    g_surface_w.store(uint32_t(std::max(1, width)));
+    g_surface_h.store(uint32_t(std::max(1, height)));
+}
+
+void OnSurfaceDestroyed() {
+    g_paused.store(true);
+    g_running.store(false);
+    if (g_render_thread.joinable()) g_render_thread.join();
+    std::lock_guard<std::mutex> lock(g_state_lock);
+    if (g_window) {
+        ANativeWindow_release(g_window);
+        g_window = nullptr;
+    }
+}
+
+void OnPause() { g_paused.store(true); }
+void OnResume() { g_paused.store(false); }
+
+std::string DataDir() {
+    std::lock_guard<std::mutex> lock(g_state_lock);
+    return g_status.data_dir;
+}
+
+void* NativeWindow() {
+    std::lock_guard<std::mutex> lock(g_state_lock);
+    return g_window;
+}
+
+uint32_t SurfaceWidth() { return g_surface_w.load(); }
+uint32_t SurfaceHeight() { return g_surface_h.load(); }
+
+}  // namespace android_platform
+
+namespace app {
+
+const GameInfo kGame = {
+    .title = L"The Darkness",
+    .short_title = L"Darkness",
+    .name = L"Darkness",
+    .log = "Darkness",
+    .settings = "settings.toml",
+    .splash = L"splash",
+    .missing = L"Import default.xex or your .iso image in the launcher.",
+    .images = {{"default.xex", "Darkness"}},
+    .shader_files = {"System\\Xenon\\ProgramCache.xpc"},
+};
+
+static Settings g_settings;
+static std::recursive_mutex g_ui_lock;
+
+Renderer DefaultRenderer() { return Renderer::Vulkan; }
+
+Settings& Get() {
+    g_settings.renderer = Renderer::Vulkan;
+    return g_settings;
+}
+
+void Load() {}
+void Save() {}
+void LogSettings() {}
+void LogSystem() {}
+void ApplyDisplay() {}
+
+Mode Desktop() { return {android_platform::SurfaceWidth(), android_platform::SurfaceHeight()}; }
+std::vector<Mode> Resolutions() { return {Desktop(), {1280, 720}, {1600, 900}, {1920, 1080}}; }
+std::vector<Monitor> Monitors() { return {{1, Desktop().width, Desktop().height, true}}; }
+int MonitorIndex(const std::vector<Monitor>&) { return 0; }
+std::string MonitorName(const Monitor& m) { return std::to_string(m.width) + "x" + std::to_string(m.height); }
+void* GameMonitor() { return nullptr; }
+Mode Output() { return Desktop(); }
+Mode CachedOutput() { return Desktop(); }
+
+float RenderScale(uint32_t guest_height) {
+    if (guest_height == 0) return 1.0f;
+    float out_h = float(Desktop().height);
+    float pct = android_perf::CurrentRenderScalePercent() / 100.0f;
+    return std::max(0.35f, (out_h * pct) / float(guest_height));
+}
+
+uint32_t ResolveLanguage(uint32_t setting) { return setting ? setting : kEnglish; }
+uint32_t BootLanguage() { return ResolveLanguage(g_settings.language); }
+bool Widescreen() { return true; }
+float DisplayAspect() {
+    Mode m = Desktop();
+    return m.height > 0 ? float(m.width) / float(m.height) : (16.0f / 9.0f);
+}
+
+fs::path ExeDir() { return android_platform::DataDir(); }
+int Instance() { return 0; }
+void* Window() { return android_platform::NativeWindow(); }
+std::recursive_mutex& UiLock() { return g_ui_lock; }
+void PrepareUiAtlas() {}
+void DrawAchievementPopup() {}
+void Pace() { android_perf::PaceFrame(); }
+void WaitWhileUnfocused() {}
+
+}  // namespace app

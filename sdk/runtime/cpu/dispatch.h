@@ -8,8 +8,8 @@
 // host functions the guest calls through a pointer.
 namespace dispatch {
 
-#ifdef _WIN32
-bool Load(const std::filesystem::path& dll);  // the game code DLL
+#if defined(_WIN32) || defined(__ANDROID__)
+bool Load(const std::filesystem::path& dll);  // the game code DLL (Windows) or .so (Android)
 #endif
 void Init();  // after the kernel and XAM exports registered
 uint32_t EntryPoint();

@@ -19,6 +19,11 @@ extern "C" __attribute__((used)) inline int _fltused = 0;
 #elif defined(_WIN32)
 #define PPC_HOST_API __declspec(dllexport)
 #define PPC_HOST_EXPORT __declspec(dllexport)
+#elif defined(__ANDROID__)
+#define PPC_HOST_API __attribute__((visibility("default")))
+#define PPC_HOST_EXPORT __attribute__((visibility("default")))
+#define PPC_WEAK_FUNC(name, impl) \
+    extern "C" __attribute__((weak, noinline, visibility("default"))) void name(PPCContext& __restrict ctx, uint8_t* base) { impl(ctx, base); }
 #else
 // the headless harness links the generated code into its executable
 #define PPC_HOST_API
@@ -224,9 +229,23 @@ inline double ppc_fmadds(double a, double c, double b) {
 inline double ppc_fsel(double a, double b, double c) { return a >= 0.0 ? c : b; }
 
 // fres and frsqrte are estimates on the console too; the host estimates are at least as precise
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+inline double ppc_fres(double v) {
+    float x = float(v);
+    float r = vrecpes_f32(x);
+    return r * vrecpss_f32(x, r);
+}
+inline double ppc_frsqrte(double v) {
+    float x = float(v);
+    float r = vrsqrtes_f32(x);
+    return r * vrsqrtss_f32(x * r, r);
+}
+#else
 typedef float PPCFloat4 __attribute__((vector_size(16)));
 inline double ppc_fres(double v) { return __builtin_ia32_rcpss(PPCFloat4{float(v), 0, 0, 0})[0]; }
 inline double ppc_frsqrte(double v) { return __builtin_ia32_rsqrtss(PPCFloat4{float(v), 0, 0, 0})[0]; }
+#endif
 
 // conversions to integer saturate, NaN gives the most negative value; the integer sits in the low bits
 inline double ppc_fctiw_value(double r) {

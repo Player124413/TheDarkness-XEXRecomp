@@ -1,6 +1,11 @@
 # build
 /out/
 /build/
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/app/.cxx/
+/android/app/src/main/jniLibs/arm64-v8a/libdarkness_code.so
 *.zip
 *.pdb
 *.exe

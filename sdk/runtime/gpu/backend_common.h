@@ -8,7 +8,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#ifdef _WIN32
 #include <d3dcommon.h>
+#endif
 #include <dxgiformat.h>
 
 #include <algorithm>

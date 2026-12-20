@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_obsidian">#0A0A0E</color>
+    <color name="bg_surface">#14141B</color>
+    <color name="bg_surface_elevated">#1E1E28</color>
+    <color name="border_subtle">#2D2D3B</color>
+    <color name="accent_crimson">#D12F2F</color>
+    <color name="accent_crimson_glow">#FF4A4A</color>
+    <color name="accent_amber">#E8A838</color>
+    <color name="accent_emerald">#2EB872</color>
+    <color name="text_primary">#F4F4F7</color>
+    <color name="text_secondary">#A4A4B5</color>
+    <color name="text_dim">#6D6D7F</color>
+</resources>

@@ -20,7 +20,14 @@
 #include <utility>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
+inline void CpuPause() { _mm_pause(); }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+inline void CpuPause() { __asm__ volatile("yield" ::: "memory"); }
+#else
+inline void CpuPause() {}
+#endif
 
 #include "app/app.h"
 #include "core/log.h"
@@ -509,7 +516,7 @@ public:
         Flush();
         for (uint32_t spins = 0; ran_.load(std::memory_order_acquire) < seq; spins++) {
             if (spins < kSpins) {
-                _mm_pause();
+                CpuPause();
             } else {
                 std::this_thread::yield();
             }
@@ -557,7 +564,7 @@ public:
         // the running batch ends sooner than a sleep and its wake would
         for (uint32_t spins = 0; ran_.load(std::memory_order_acquire) < reading; spins++) {
             if (spins < kSpins) {
-                _mm_pause();
+                CpuPause();
             } else {
                 std::this_thread::yield();
             }

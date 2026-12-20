@@ -44,8 +44,12 @@ constexpr uint32_t kMinStack = 0x10000;
 constexpr uint32_t kInitialFrame = 0x80;
 constexpr uint32_t kTlsSlots = 64;
 constexpr uint32_t kHostThreadStack = 0x20000;  // guest stack of the runtime's own threads (DPCs)
-// recompiled code nests host frames as deep as the guest's calls; committed, as the game code has no stack probes
+// recompiled code nests host frames as deep as the guest's calls; demand-paged on Android/Linux to keep RAM footprint lean
+#ifdef __ANDROID__
+constexpr size_t kHostStack = 16u << 20;
+#else
 constexpr size_t kHostStack = 32u << 20;
+#endif
 
 uint32_t NewTlsBlock() {
     if (!g_tls_size) return 0;

@@ -18,8 +18,17 @@
 #endif
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/ioctl.h>
+// Stable Android ashmem ioctl ABI (avoids removed <linux/ashmem.h> in NDK r26+)
+#define XEX_ASHMEM_NAME_LEN 256
+#define XEX_ASHMEM_SET_NAME _IOW(0x77, 1, char[XEX_ASHMEM_NAME_LEN])
+#define XEX_ASHMEM_SET_SIZE _IOW(0x77, 3, size_t)
+#endif
 #endif
 
 namespace mem {
@@ -111,13 +120,55 @@ static uint8_t* Reserve() {
 #else
 static bool CommitPhysical(uint32_t, uint32_t) { return true; }
 
+static int CreateSharedRamFd(size_t size) {
+    int fd = -1;
+#if defined(__NR_memfd_create)
+    fd = int(syscall(__NR_memfd_create, "xex_ram", 0));
+    if (fd >= 0 && ftruncate(fd, off_t(size)) == 0) return fd;
+    if (fd >= 0) close(fd);
+    fd = -1;
+#endif
+#ifdef __ANDROID__
+    // Fallback for older Android kernels without memfd_create (API 24-29)
+    fd = open("/dev/ashmem", O_RDWR);
+    if (fd >= 0) {
+        char name[XEX_ASHMEM_NAME_LEN] = "xex_ram";
+        if (ioctl(fd, XEX_ASHMEM_SET_NAME, name) == 0 && ioctl(fd, XEX_ASHMEM_SET_SIZE, size) == 0) return fd;
+        close(fd);
+        fd = -1;
+    }
+    // Final fallback: unlinked file in /data/local/tmp or TMPDIR
+    const char* tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) tmpdir = "/data/local/tmp";
+    std::string path = std::string(tmpdir) + "/xex_ram_XXXXXX";
+    fd = mkstemp(path.data());
+    if (fd >= 0) {
+        unlink(path.c_str());
+        if (ftruncate(fd, off_t(size)) == 0) return fd;
+        close(fd);
+        fd = -1;
+    }
+#endif
+    return fd;
+}
+
 static uint8_t* Reserve() {
-    void* p = mmap(reinterpret_cast<void*>(0x100000000ull - kEdge), kSpace + 2 * kEdge, PROT_NONE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED) return nullptr;
-    auto* b = static_cast<uint8_t*>(p) + kEdge;
-    int fd = memfd_create("ram", 0);
-    if (fd < 0 || ftruncate(fd, kPhysicalSize)) return nullptr;
+    uint8_t* b = nullptr;
+    // Try fixed hints first for reproducible dumps, then kernel-chosen base for strict ASLR / 39-bit VA Android kernels
+    for (uint64_t hint : {0x100000000ull, 0x200000000ull, 0x400000000ull, 0ull}) {
+        void* want = hint ? reinterpret_cast<void*>(hint - kEdge) : nullptr;
+        void* p = mmap(want, kSpace + 2 * kEdge, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED) continue;
+        b = static_cast<uint8_t*>(p) + kEdge;
+        break;
+    }
+    if (!b) return nullptr;
+    int fd = CreateSharedRamFd(kPhysicalSize);
+    if (fd < 0) {
+        munmap(b - kEdge, kSpace + 2 * kEdge);
+        return nullptr;
+    }
     // address, size, physical offset: the 4 KB window one page up, its last page wrapping to page 0, and its last
     // 64 KB again below the space
     const int64_t views[][3] = {{kPhysical64k, kPhysicalSize, 0},
@@ -128,8 +179,13 @@ static uint8_t* Reserve() {
                                 {-int64_t(kPage), kPage, 0}};
     for (const auto& v : views) {
         void* at = mmap(b + v[0], size_t(v[1]), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, off_t(v[2]));
-        if (at == MAP_FAILED) return nullptr;
+        if (at == MAP_FAILED) {
+            close(fd);
+            munmap(b - kEdge, kSpace + 2 * kEdge);
+            return nullptr;
+        }
     }
+    close(fd);
     return b;
 }
 #endif

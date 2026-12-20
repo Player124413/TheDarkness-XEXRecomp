@@ -1,7 +1,14 @@
 #pragma once
 // Vector unit helpers for the recompiled code. Registers hold their 16 bytes reversed (ppc_context.h): guest
 // element i of n is host lane n - 1 - i, so lane wise operations need no shuffles and the 128 bit value reads as a
-// host integer. Denormals are flushed by the thread's MXCSR, as the console's non Java mode does.
+// host integer. Denormals are flushed by the thread's MXCSR (x86) or FPCR (ARM64), as the console's non Java mode does.
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define PPC_ARCH_ARM64 1
+#include <arm_neon.h>
+#else
+#define PPC_ARCH_ARM64 0
+#endif
 
 typedef uint8_t PPCu8x16 __attribute__((vector_size(16)));
 typedef int8_t PPCs8x16 __attribute__((vector_size(16)));
@@ -64,7 +71,14 @@ inline PPCVec ppc_lvsl(uint32_t ea) { return ppc_down_from(ea & 15); }
 inline PPCVec ppc_lvsr(uint32_t ea) { return ppc_down_from(16 - (ea & 15)); }
 
 inline PPCVec ppc_pshufb(PPCVec v, PPCVec idx) {
+#if PPC_ARCH_ARM64
+    // ARM64 tbl returns 0 for any index >= 16; mask bit 7 -> 0xFF and low nibble for exact pshufb semantics
+    uint8x16_t m = vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(idx), 7));
+    uint8x16_t i = vorrq_u8(vandq_u8(idx, vdupq_n_u8(0x0F)), m);
+    return (PPCVec)vqtbl1q_u8(v, i);
+#else
     return (PPCVec)__builtin_ia32_pshufb128((PPCc8x16)v, (PPCc8x16)idx);
+#endif
 }
 
 // lvlx: the bytes from ea to its block end, left aligned, zeros after; indices past 15 get bit 7, which zeroes
@@ -93,10 +107,18 @@ inline void ppc_stvrx(uint8_t* base, uint32_t ea, PPCVec v) {
 
 // vperm: guest byte s of a:b is host byte 15 - s of a or of b, so the index is ~s & 15; bit 4 picks b
 inline PPCVec ppc_vperm(PPCVec a, PPCVec b, PPCVec c) {
+#if PPC_ARCH_ARM64
+    // Single-instruction ARM64 vqtbl2q_u8 lookup across 32-byte table [a, b]
+    // bit 4 selects b (offset +16), low 4 bits are inverted (~c & 15)
+    uint8x16_t idx = vorrq_u8(vandq_u8(vmvnq_u8(c), vdupq_n_u8(0x0F)), vandq_u8(c, vdupq_n_u8(0x10)));
+    uint8x16x2_t tbl = {a, b};
+    return (PPCVec)vqtbl2q_u8(tbl, idx);
+#else
     PPCVec idx = ~c & uint8_t(15);
     PPCVec from_b = (PPCVec)(PPC_V(PPCu16x8, c) << 3);  // bit 4 to bit 7, the blend selector
     return (PPCVec)__builtin_ia32_pblendvb128((PPCc8x16)ppc_pshufb(a, idx), (PPCc8x16)ppc_pshufb(b, idx),
                                               (PPCc8x16)from_b);
+#endif
 }
 
 inline PPCVec ppc_vsel(PPCVec a, PPCVec b, PPCVec c) { return (a & ~c) | (b & c); }
@@ -171,8 +193,22 @@ PPC_VEC2(vmulosh, PPCs32x4, ((a << 16) >> 16) * ((b << 16) >> 16))
 PPC_VEC2(vaddfp, PPCf32x4, a + b)
 PPC_VEC2(vsubfp, PPCf32x4, a - b)
 PPC_VEC2(vmulfp, PPCf32x4, a * b)
+#if PPC_ARCH_ARM64
+// Match x86 maxps/minps semantics: returns b when either lane is NaN or a == b
+inline PPCVec ppc_vmaxfp(PPCVec va, PPCVec vb) {
+    float32x4_t a = (float32x4_t)va;
+    float32x4_t b = (float32x4_t)vb;
+    return (PPCVec)vbslq_f32(vcgtq_f32(a, b), a, b);
+}
+inline PPCVec ppc_vminfp(PPCVec va, PPCVec vb) {
+    float32x4_t a = (float32x4_t)va;
+    float32x4_t b = (float32x4_t)vb;
+    return (PPCVec)vbslq_f32(vcltq_f32(a, b), a, b);
+}
+#else
 PPC_VEC2(vmaxfp, PPCf32x4, __builtin_ia32_maxps(a, b))
 PPC_VEC2(vminfp, PPCf32x4, __builtin_ia32_minps(a, b))
+#endif
 PPC_VEC2(vcmpeqfp, PPCf32x4, a == b)
 PPC_VEC2(vcmpgefp, PPCf32x4, a >= b)
 PPC_VEC2(vcmpgtfp, PPCf32x4, a > b)
@@ -185,7 +221,9 @@ inline PPCVec ppc_vfma(PPCVec va, PPCVec vc, PPCVec vb) {
     PPCf32x4 a = (PPCf32x4)va;
     PPCf32x4 b = (PPCf32x4)vb;
     PPCf32x4 c = (PPCf32x4)vc;
-#ifdef __FMA__
+#if PPC_ARCH_ARM64
+    return (PPCVec)vfmaq_f32(b, a, c);
+#elif defined(__FMA__)
     return (PPCVec)__builtin_elementwise_fma(a, c, b);
 #else
     PPCf64x2 lo = __builtin_convertvector(__builtin_shufflevector(a, a, 0, 1), PPCf64x2) *
@@ -206,8 +244,24 @@ inline PPCVec ppc_vnmsubfp(PPCVec a, PPCVec c, PPCVec b) {
 }
 
 // estimates, as the console's are; the host ones meet the same precision
+#if PPC_ARCH_ARM64
+inline PPCVec ppc_vrefp(PPCVec b) {
+    float32x4_t x = (float32x4_t)b;
+    float32x4_t r = vrecpeq_f32(x);
+    // One Newton-Raphson step matches Xbox 360 VMX128 12-bit+ estimate precision across all edge cases
+    r = vmulq_f32(vrecpsq_f32(x, r), r);
+    return (PPCVec)r;
+}
+inline PPCVec ppc_vrsqrtefp(PPCVec b) {
+    float32x4_t x = (float32x4_t)b;
+    float32x4_t r = vrsqrteq_f32(x);
+    r = vmulq_f32(vrsqrtsq_f32(vmulq_f32(x, r), r), r);
+    return (PPCVec)r;
+}
+#else
 inline PPCVec ppc_vrefp(PPCVec b) { return (PPCVec)__builtin_ia32_rcpps((PPCf32x4)b); }
 inline PPCVec ppc_vrsqrtefp(PPCVec b) { return (PPCVec)__builtin_ia32_rsqrtps((PPCf32x4)b); }
+#endif
 inline PPCVec ppc_vexptefp(PPCVec vb) {
     PPCf32x4 b = (PPCf32x4)vb;
     return (PPCVec)PPCf32x4{__builtin_exp2f(b[0]), __builtin_exp2f(b[1]), __builtin_exp2f(b[2]), __builtin_exp2f(b[3])};
@@ -218,10 +272,17 @@ inline PPCVec ppc_vlogefp(PPCVec vb) {
 }
 
 // rounding modes of roundps: nearest 0, down 1, up 2, toward zero 3; 8 keeps it quiet
+#if PPC_ARCH_ARM64
+inline PPCVec ppc_vrfin(PPCVec b) { return (PPCVec)vrndnq_f32((float32x4_t)b); }
+inline PPCVec ppc_vrfim(PPCVec b) { return (PPCVec)vrndmq_f32((float32x4_t)b); }
+inline PPCVec ppc_vrfip(PPCVec b) { return (PPCVec)vrndpq_f32((float32x4_t)b); }
+inline PPCVec ppc_vrfiz(PPCVec b) { return (PPCVec)vrndq_f32((float32x4_t)b); }
+#else
 inline PPCVec ppc_vrfin(PPCVec b) { return (PPCVec)__builtin_ia32_roundps((PPCf32x4)b, 8); }
 inline PPCVec ppc_vrfim(PPCVec b) { return (PPCVec)__builtin_ia32_roundps((PPCf32x4)b, 9); }
 inline PPCVec ppc_vrfip(PPCVec b) { return (PPCVec)__builtin_ia32_roundps((PPCf32x4)b, 10); }
 inline PPCVec ppc_vrfiz(PPCVec b) { return (PPCVec)__builtin_ia32_roundps((PPCf32x4)b, 11); }
+#endif
 
 // fixed point conversions scale by 2^uimm and saturate; NaN converts to 0
 inline PPCVec ppc_vcfsx(PPCVec b, uint32_t uimm) {
@@ -258,26 +319,50 @@ inline PPCVec ppc_vpkuwum(PPCVec a, PPCVec b) {
     return (PPCVec)__builtin_shufflevector((PPCu16x8)b, (PPCu16x8)a, 0, 2, 4, 6, 8, 10, 12, 14);
 }
 inline PPCVec ppc_vpkshss(PPCVec a, PPCVec b) {
+#if PPC_ARCH_ARM64
+    return (PPCVec)vcombine_s8(vqmovn_s16((int16x8_t)b), vqmovn_s16((int16x8_t)a));
+#else
     return (PPCVec)__builtin_ia32_packsswb128((PPCs16x8)b, (PPCs16x8)a);
+#endif
 }
 inline PPCVec ppc_vpkshus(PPCVec a, PPCVec b) {
+#if PPC_ARCH_ARM64
+    return (PPCVec)vcombine_u8(vqmovun_s16((int16x8_t)b), vqmovun_s16((int16x8_t)a));
+#else
     return (PPCVec)__builtin_ia32_packuswb128((PPCs16x8)b, (PPCs16x8)a);
+#endif
 }
 inline PPCVec ppc_vpkuhus(PPCVec a, PPCVec b) {
+#if PPC_ARCH_ARM64
+    return (PPCVec)vcombine_u8(vqmovn_u16((uint16x8_t)b), vqmovn_u16((uint16x8_t)a));
+#else
     PPCu16x8 x = __builtin_elementwise_min((PPCu16x8)a, PPCu16x8{} + 255);
     PPCu16x8 y = __builtin_elementwise_min((PPCu16x8)b, PPCu16x8{} + 255);
     return (PPCVec)__builtin_ia32_packuswb128((PPCs16x8)y, (PPCs16x8)x);
+#endif
 }
 inline PPCVec ppc_vpkswss(PPCVec a, PPCVec b) {
+#if PPC_ARCH_ARM64
+    return (PPCVec)vcombine_s16(vqmovn_s32((int32x4_t)b), vqmovn_s32((int32x4_t)a));
+#else
     return (PPCVec)__builtin_ia32_packssdw128((PPCs32x4)b, (PPCs32x4)a);
+#endif
 }
 inline PPCVec ppc_vpkswus(PPCVec a, PPCVec b) {
+#if PPC_ARCH_ARM64
+    return (PPCVec)vcombine_u16(vqmovun_s32((int32x4_t)b), vqmovun_s32((int32x4_t)a));
+#else
     return (PPCVec)__builtin_ia32_packusdw128((PPCs32x4)b, (PPCs32x4)a);
+#endif
 }
 inline PPCVec ppc_vpkuwus(PPCVec a, PPCVec b) {
+#if PPC_ARCH_ARM64
+    return (PPCVec)vcombine_u16(vqmovn_u32((uint32x4_t)b), vqmovn_u32((uint32x4_t)a));
+#else
     PPCu32x4 x = __builtin_elementwise_min((PPCu32x4)a, PPCu32x4{} + 65535);
     PPCu32x4 y = __builtin_elementwise_min((PPCu32x4)b, PPCu32x4{} + 65535);
     return (PPCVec)__builtin_ia32_packusdw128((PPCs32x4)y, (PPCs32x4)x);
+#endif
 }
 
 // unpacks: the guest's high half is the host's upper lanes
@@ -354,7 +439,13 @@ inline PPCVec ppc_vmsummbm(PPCVec a, PPCVec b, PPCVec c) { return ppc_msum<int8_
 inline PPCVec ppc_vmsumuhm(PPCVec a, PPCVec b, PPCVec c) { return ppc_msum<uint16_t, uint16_t>(a, b, c, false, false); }
 inline PPCVec ppc_vmsumuhs(PPCVec a, PPCVec b, PPCVec c) { return ppc_msum<uint16_t, uint16_t>(a, b, c, false, true); }
 inline PPCVec ppc_vmsumshm(PPCVec a, PPCVec b, PPCVec c) {
+#if PPC_ARCH_ARM64
+    int32x4_t lo = vmull_s16(vget_low_s16((int16x8_t)a), vget_low_s16((int16x8_t)b));
+    int32x4_t hi = vmull_high_s16((int16x8_t)a, (int16x8_t)b);
+    return (PPCVec)vaddq_s32(vpaddq_s32(lo, hi), (int32x4_t)c);
+#else
     return (PPCVec)((PPCs32x4)__builtin_ia32_pmaddwd128((PPCs16x8)a, (PPCs16x8)b) + (PPCs32x4)c);
+#endif
 }
 inline PPCVec ppc_vmsumshs(PPCVec a, PPCVec b, PPCVec c) { return ppc_msum<int16_t, int16_t>(a, b, c, true, false); }
 inline PPCVec ppc_vsum4ubs(PPCVec a, PPCVec b) { return ppc_msum<uint8_t, uint8_t>(a, PPCVec{} + 1, b, false, true); }
@@ -406,8 +497,20 @@ inline PPCVec ppc_mfvscr(const PPCContext& ctx) { return (PPCVec)PPCu32x4{ctx.vs
 inline void ppc_mtvscr(PPCContext& ctx, PPCVec v) { ctx.vscr_sat = PPC_V(PPCu32x4, v)[0] & 1; }
 
 // VMX128 dot products: guest x, y, z are host lanes 3, 2, 1; the sum goes to every lane
+#if PPC_ARCH_ARM64
+inline PPCVec ppc_vmsum3fp(PPCVec a, PPCVec b) {
+    float32x4_t p = vmulq_f32((float32x4_t)a, (float32x4_t)b);
+    float s = vgetq_lane_f32(p, 3) + vgetq_lane_f32(p, 2) + vgetq_lane_f32(p, 1);
+    return (PPCVec)vdupq_n_f32(s);
+}
+inline PPCVec ppc_vmsum4fp(PPCVec a, PPCVec b) {
+    float32x4_t p = vmulq_f32((float32x4_t)a, (float32x4_t)b);
+    return (PPCVec)vdupq_n_f32(vaddvq_f32(p));
+}
+#else
 inline PPCVec ppc_vmsum3fp(PPCVec a, PPCVec b) { return (PPCVec)__builtin_ia32_dpps((PPCf32x4)a, (PPCf32x4)b, 0xEF); }
 inline PPCVec ppc_vmsum4fp(PPCVec a, PPCVec b) { return (PPCVec)__builtin_ia32_dpps((PPCf32x4)a, (PPCf32x4)b, 0xFF); }
+#endif
 
 // IEEE half precision
 inline float ppc_half_to_float(uint32_t h) {

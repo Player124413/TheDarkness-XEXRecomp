@@ -1,5 +1,6 @@
 #pragma once
-// Vulkan through vulkan-1.dll, loaded at run time: a PC without it still starts on Direct3D
+// Vulkan loaded at run time: vulkan-1.dll on Windows, libvulkan.so on Android/Linux
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -7,11 +8,16 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
 #include <vulkan/vulkan.h>
+#ifdef _WIN32
 #include <vulkan/vulkan_win32.h>
+#elif defined(__ANDROID__)
+#include <vulkan/vulkan_android.h>
+#endif
 
 #include <string>
 
@@ -21,6 +27,14 @@ namespace gpu {
     X(vkCreateInstance)                       \
     X(vkEnumerateInstanceExtensionProperties) \
     X(vkEnumerateInstanceVersion)
+
+#ifdef _WIN32
+#define VK_SURFACE_CREATE_FN(X) X(vkCreateWin32SurfaceKHR)
+#elif defined(__ANDROID__)
+#define VK_SURFACE_CREATE_FN(X) X(vkCreateAndroidSurfaceKHR)
+#else
+#define VK_SURFACE_CREATE_FN(X)
+#endif
 
 #define VK_INSTANCE_FUNCTIONS(X)                       \
     X(vkDestroyInstance)                               \
@@ -35,7 +49,7 @@ namespace gpu {
     X(vkEnumerateDeviceExtensionProperties)            \
     X(vkCreateDevice)                                  \
     X(vkGetDeviceProcAddr)                             \
-    X(vkCreateWin32SurfaceKHR)                         \
+    VK_SURFACE_CREATE_FN(X)                            \
     X(vkDestroySurfaceKHR)                             \
     X(vkGetPhysicalDeviceSurfaceSupportKHR)            \
     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)       \
@@ -169,18 +183,32 @@ VK_DEVICE_FUNCTIONS(VK_DECLARE_FUNCTION)
 VK_OPTIONAL_DEVICE_FUNCTIONS(VK_DECLARE_FUNCTION)
 #undef VK_DECLARE_FUNCTION
 
-// vulkan-1.dll and the functions before an instance; false when the PC has no Vulkan
+// vulkan-1.dll (Windows) or libvulkan.so (Android/Linux) and the functions before an instance
 bool LoadVulkan();
-// a Vulkan 1.3 instance that draws to windows, null without one
+// a Vulkan instance that draws to windows (1.3 on desktop, 1.1+ on Android), null without one
 VkInstance CreateVulkanInstance();
 void LoadInstanceFunctions(VkInstance instance);
 // the name of the first function the driver lacks, null when it has them all
 const char* LoadDeviceFunctions(VkDevice device);
 
+// Mobile capability summary probed during device selection
+struct VulkanCaps {
+    uint32_t api_version = 0;
+    bool has_bc_textures = false;
+    bool has_push_descriptor = false;
+    bool has_dynamic_rendering = false;
+    bool has_sync2 = false;
+    bool has_timeline_semaphore = false;
+    bool has_independent_blend = false;
+    bool has_clip_distance = false;
+    bool has_anisotropy = false;
+    VkFormat depth_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    VkFormat preferred_swap_format = VK_FORMAT_B8G8R8A8_UNORM;
+};
+VulkanCaps QueryVulkanCaps(VkPhysicalDevice pd);
+
 constexpr VkFormat kVulkanDepthFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;  // the title's depth targets
-// what a renderer cannot draw without: Vulkan 1.3's dynamic rendering, synchronization 2 and timeline semaphores, a
-// swap chain, push descriptors for its passes, BC textures, independent blending, clip distances, a stencilled float
-// depth to draw and sample, and descriptor limits past the title's 32 textures a stage; why not in missing
+// Checks whether a physical device can run the renderer; on Android supports software BC decoding & D24S8 fallback
 bool VulkanUsable(VkPhysicalDevice pd, std::string& missing);
 // the dedicated GPU first on hybrid laptops, as Direct3D asks for the high performance one
 int VulkanDeviceRank(VkPhysicalDeviceType t);

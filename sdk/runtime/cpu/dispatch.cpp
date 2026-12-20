@@ -10,7 +10,12 @@
 #include <windows.h>
 #endif
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <xmmintrin.h>
+#endif
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -46,7 +51,15 @@ std::vector<PPCFunc*> g_imports;
 uint32_t g_lo = 0;
 uint32_t g_hi = 0;
 #ifdef _WIN32
-// the recompiled code's tables, exported by the game code DLL
+// the game code DLL's tables, exported by the game code DLL
+const PPCFuncMapping* g_mappings = nullptr;
+const PPCImport* g_import_list = nullptr;
+PPCFunc* const* g_bodies = nullptr;
+const uint8_t* g_exact = nullptr;
+const uint32_t* g_symbols = nullptr;
+uint32_t g_entry = 0;
+#elif defined(__ANDROID__)
+// Android loads libdarkness_code.so dynamically via dlopen (or links it statically when built together)
 const PPCFuncMapping* g_mappings = nullptr;
 const PPCImport* g_import_list = nullptr;
 PPCFunc* const* g_bodies = nullptr;
@@ -179,6 +192,33 @@ bool Load(const std::filesystem::path& dll) {
     g_entry = *entry;
     return true;
 }
+#elif defined(__ANDROID__)
+bool Load(const std::filesystem::path& so) {
+    void* m = dlopen(so.c_str(), RTLD_NOW | RTLD_GLOBAL);
+    if (!m) {
+        LOGE("dispatch: dlopen %s failed: %s", so.c_str(), dlerror());
+        return false;
+    }
+    g_mappings = reinterpret_cast<const PPCFuncMapping*>(dlsym(m, "PPCFuncMappings"));
+    g_import_list = reinterpret_cast<const PPCImport*>(dlsym(m, "PPCImports"));
+    auto* lo = reinterpret_cast<const uint32_t*>(dlsym(m, "PPCCodeBase"));
+    auto* hi = reinterpret_cast<const uint32_t*>(dlsym(m, "PPCCodeEnd"));
+    auto* entry = reinterpret_cast<const uint32_t*>(dlsym(m, "PPCEntryPoint"));
+    g_bodies = reinterpret_cast<PPCFunc* const*>(dlsym(m, "PPCBodies"));
+    g_exact = reinterpret_cast<const uint8_t*>(dlsym(m, "PPCExactCallees"));
+    g_symbols = reinterpret_cast<const uint32_t*>(dlsym(m, "PPCSymbols"));
+    if (!g_mappings || !g_import_list || !lo || !hi || !entry || !g_bodies || !g_exact || !g_symbols) {
+        LOGE("dispatch: %s is missing required PPC exports", so.c_str());
+        return false;
+    }
+#ifdef IMAGE_LAYOUT_KEYS
+    if (!TakeLayout(reinterpret_cast<const uint32_t*>(dlsym(m, "PPCLayout")))) return false;
+#endif
+    g_lo = *lo;
+    g_hi = *hi;
+    g_entry = *entry;
+    return true;
+}
 #endif
 
 uint32_t EntryPoint() { return g_entry; }
@@ -187,13 +227,17 @@ PPCFunc* const* Table() { return g_table.data(); }
 PPCFunc* const* Imports() { return g_imports.data(); }
 
 void Init() {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__ANDROID__)
     g_lo = PPCCodeBase;
     g_hi = PPCCodeEnd;
 #ifdef IMAGE_LAYOUT_KEYS
     if (!TakeLayout(PPCLayout)) std::abort();
 #endif
 #endif
+    if (!g_mappings || g_hi <= g_lo) {
+        LOGE("dispatch: game code not loaded");
+        return;
+    }
     g_table.assign((g_hi - g_lo) / 4, nullptr);
     size_t n = 0;
     for (const PPCFuncMapping* m = g_mappings; m->host; m++, n++) {
@@ -387,14 +431,26 @@ uint64_t ppc_timebase() {
     return sec * kTimebaseHz + rem * kTimebaseHz / 1000000000ull;
 }
 
-// FPSCR RN (nearest, zero, +inf, -inf) as MXCSR RC, and NI as flush to zero with denormals as zero
+// FPSCR RN (nearest, zero, +inf, -inf) as MXCSR RC (x86) or FPCR RMode (ARM64), and NI as flush to zero
 void ppc_fpscr_changed(PPCContext& ctx) {
+    constexpr uint32_t kFpscrNi = 0x4;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // ARM64 FPCR: RMode bits [23:22] = 00 RN, 01 RP (+inf), 10 RM (-inf), 11 RZ (zero); FZ = bit 24
+    constexpr uint64_t kRounding[] = {0ull << 22, 3ull << 22, 1ull << 22, 2ull << 22};
+    constexpr uint64_t kRoundingMask = 3ull << 22;
+    constexpr uint64_t kFlush = 1ull << 24;
+    uint64_t fpcr = 0;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    fpcr = (fpcr & ~(kRoundingMask | kFlush)) | kRounding[ctx.fpscr & 3];
+    if (ctx.fpscr & kFpscrNi) fpcr |= kFlush;
+    __asm__ volatile("msr fpcr, %0" :: "r"(fpcr));
+#else
     constexpr uint32_t kRounding[] = {0x0000, 0x6000, 0x4000, 0x2000};
     constexpr uint32_t kRoundingMask = 0x6000;
     constexpr uint32_t kFlush = 0x8040;
-    constexpr uint32_t kFpscrNi = 0x4;
     uint32_t csr = _mm_getcsr() & ~(kRoundingMask | kFlush);
     csr |= kRounding[ctx.fpscr & 3];
     if (ctx.fpscr & kFpscrNi) csr |= kFlush;
     _mm_setcsr(csr);
+#endif
 }
