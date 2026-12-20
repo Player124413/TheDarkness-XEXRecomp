@@ -2725,7 +2725,7 @@ void VulkanBackend::ClearTarget(Target& t, uint32_t flags, const float color[4],
     }
     RECT area{0, 0, LONG(L().open_w), LONG(L().open_h)};
     RECT r = rect ? *rect : area;
-    r = {std::max(r.left, 0L), std::max(r.top, 0L), std::min(r.right, area.right), std::min(r.bottom, area.bottom)};
+    r = {std::max<LONG>(r.left, 0), std::max<LONG>(r.top, 0), std::min(r.right, area.right), std::min(r.bottom, area.bottom)};
     VkClearAttachment a{aspect, open < int(kColorSlots) ? uint32_t(open) : 0, value};
     VkClearRect cr{Rect2D(r), 0, 1};
     if (cr.rect.extent.width && cr.rect.extent.height) vkCmdClearAttachments(Cmd(), 1, &a, 1, &cr);
@@ -4657,7 +4657,11 @@ void VulkanBackend::StartCapture() {
     cap_dir_ = root / ("frame_" + std::to_string(presents_));
     std::error_code ec;
     std::filesystem::create_directories(cap_dir_, ec);
+#ifdef _WIN32
     cap_ = _wfopen((cap_dir_ / "draws.txt").c_str(), L"w");
+#else
+    cap_ = std::fopen((cap_dir_ / "draws.txt").c_str(), "w");
+#endif
     cap_i_ = 0;
     cap_rt_ = nullptr;
     cap_shaders_.clear();
