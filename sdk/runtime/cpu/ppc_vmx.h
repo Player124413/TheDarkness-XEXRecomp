@@ -73,9 +73,10 @@ inline PPCVec ppc_lvsr(uint32_t ea) { return ppc_down_from(16 - (ea & 15)); }
 inline PPCVec ppc_pshufb(PPCVec v, PPCVec idx) {
 #if PPC_ARCH_ARM64
     // ARM64 tbl returns 0 for any index >= 16; mask bit 7 -> 0xFF and low nibble for exact pshufb semantics
-    uint8x16_t m = vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(idx), 7));
-    uint8x16_t i = vorrq_u8(vandq_u8(idx, vdupq_n_u8(0x0F)), m);
-    return (PPCVec)vqtbl1q_u8(v, i);
+    uint8x16_t u = (uint8x16_t)idx;
+    uint8x16_t m = vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(u), 7));
+    uint8x16_t i = vorrq_u8(vandq_u8(u, vdupq_n_u8(0x0F)), m);
+    return (PPCVec)vqtbl1q_u8((uint8x16_t)v, i);
 #else
     return (PPCVec)__builtin_ia32_pshufb128((PPCc8x16)v, (PPCc8x16)idx);
 #endif
@@ -110,8 +111,8 @@ inline PPCVec ppc_vperm(PPCVec a, PPCVec b, PPCVec c) {
 #if PPC_ARCH_ARM64
     // Single-instruction ARM64 vqtbl2q_u8 lookup across 32-byte table [a, b]
     // bit 4 selects b (offset +16), low 4 bits are inverted (~c & 15)
-    uint8x16_t idx = vorrq_u8(vandq_u8(vmvnq_u8(c), vdupq_n_u8(0x0F)), vandq_u8(c, vdupq_n_u8(0x10)));
-    uint8x16x2_t tbl = {a, b};
+    uint8x16_t idx = vorrq_u8(vandq_u8(vmvnq_u8((uint8x16_t)c), vdupq_n_u8(0x0F)), vandq_u8((uint8x16_t)c, vdupq_n_u8(0x10)));
+    uint8x16x2_t tbl = {(uint8x16_t)a, (uint8x16_t)b};
     return (PPCVec)vqtbl2q_u8(tbl, idx);
 #else
     PPCVec idx = ~c & uint8_t(15);
@@ -222,7 +223,7 @@ inline PPCVec ppc_vfma(PPCVec va, PPCVec vc, PPCVec vb) {
     PPCf32x4 b = (PPCf32x4)vb;
     PPCf32x4 c = (PPCf32x4)vc;
 #if PPC_ARCH_ARM64
-    return (PPCVec)vfmaq_f32(b, a, c);
+    return (PPCVec)vfmaq_f32((float32x4_t)b, (float32x4_t)a, (float32x4_t)c);
 #elif defined(__FMA__)
     return (PPCVec)__builtin_elementwise_fma(a, c, b);
 #else

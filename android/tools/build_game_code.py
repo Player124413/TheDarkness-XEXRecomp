@@ -130,7 +130,7 @@ def main() -> int:
 
     size_mb = args.out.resolve().stat().st_size / (1024 * 1024)
     print(f"SUCCESS: Built {args.out} ({size_mb:.2f} MB)")
-    print("Transfer this file to your phone and import it inside The Darkness Android Launcher.")
+    print("Bundle this file into android/app/src/main/jniLibs/arm64-v8a/libdarkness_code.so before building the APK.")
     return 0
 
 

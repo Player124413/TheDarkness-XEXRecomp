@@ -9,7 +9,7 @@
 
 // The recompiled code is built on the player's PC into a DLL beside the executable (app/game_code.cpp). The executable
 // exports the runtime and its overrides, which the DLL imports; a function with no override links to its body.
-#ifdef PPC_GAME_CODE
+#if defined(PPC_GAME_CODE) && defined(_WIN32)
 #define PPC_HOST_API __declspec(dllimport)
 #define PPC_HOST_EXPORT
 #define PPC_WEAK_FUNC(name, impl) __pragma(comment(linker, "/alternatename:" #name "=" #impl))
