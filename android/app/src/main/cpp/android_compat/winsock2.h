@@ -1,7 +1,9 @@
 #pragma once
 // Android compatibility additions on top of sdk/harness/compat/winsock2.h
 #include <windows.h>
+#define Sleep ws_sleep_duplicate_avoided
 #include_next <winsock2.h>
+#undef Sleep
 
 inline void ws_clr(SOCKET s, ws_fd_set* p) {
     for (unsigned i = 0; i < p->fd_count; ) {
