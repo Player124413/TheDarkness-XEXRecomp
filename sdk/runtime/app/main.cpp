@@ -331,6 +331,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
+    // no screensaver or display sleep while the game runs: a gamepad's input, unlike the keyboard's and mouse's, does
+    // not count as the user's for Windows's idle timer (a player's report)
+    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
