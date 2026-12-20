@@ -156,7 +156,7 @@ jobs:
             cp share/microcode_all.bin share/recipes_all.bin android/app/src/main/assets/share/
             DXC_URL="https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz"
             echo "Downloading DXC from $DXC_URL"
-            curl -fSL --retry 3 "$DXC_URL" | tar -xz -C /tmp/dxc
+            curl -sSfL --retry 3 "$DXC_URL" | tar -xz -C /tmp/dxc
             DXC_BIN=$(find /tmp/dxc -type f -name dxc | head -n 1)
             chmod +x "$DXC_BIN"
             export LD_LIBRARY_PATH="$(dirname "$DXC_BIN")/../lib:${LD_LIBRARY_PATH:-}"
@@ -174,7 +174,7 @@ jobs:
           RC=$?
           cat "$LOG"
           if [ "$RC" -ne 0 ]; then
-            ERR=$(tail -n 30 "$LOG" | tr '\n' ' ' | cut -c1-1200)
+            ERR=$(tail -n 30 "$LOG" | tr '\r\n' '  ' | cut -c1-1200)
             echo "::error title=PrecompErrors::$ERR"
             exit "$RC"
           fi
