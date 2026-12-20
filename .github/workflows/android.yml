@@ -113,18 +113,25 @@ jobs:
         env:
           BUILD_MODE: ${{ inputs.build_mode || 'both' }}
         run: |
-          set -euo pipefail
+          set -o pipefail
+          LOG=/tmp/gradle_build.log
           case "$BUILD_MODE" in
             debug)
-              gradle assembleDebug --stacktrace --no-daemon
+              gradle assembleDebug --stacktrace --no-daemon 2>&1 | tee "$LOG"
               ;;
             release)
-              gradle assembleRelease --stacktrace --no-daemon
+              gradle assembleRelease --stacktrace --no-daemon 2>&1 | tee "$LOG"
               ;;
             *)
-              gradle assembleDebug assembleRelease --stacktrace --no-daemon
+              gradle assembleDebug assembleRelease --stacktrace --no-daemon 2>&1 | tee "$LOG"
               ;;
           esac
+          RC=${PIPESTATUS[0]}
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::$(grep -iE 'error:|FAILED|FAILURE:|exception|unresolved|undefined|no member|cannot find|incompatible' "$LOG" | tail -n 20 | tr '\n' ' ' | cut -c1-900)"
+            echo "::error::TAIL: $(tail -n 25 "$LOG" | tr '\n' ' ' | cut -c1-900)"
+            exit "$RC"
+          fi
 
       - name: Upload standalone libdarkness_code.so (if built)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.default_xex_url != '' }}
