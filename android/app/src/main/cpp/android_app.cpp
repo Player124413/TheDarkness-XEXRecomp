@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "app/app.h"
@@ -89,7 +90,7 @@ std::vector<Mode> Resolutions() { return {Desktop(), {1280, 720}}; }
 
 float RenderScale(uint32_t guest_height) {
     Mode out = Output();
-    float drs = android_perf::CurrentRenderScale();
+    float drs = android_perf::CurrentRenderScalePercent() / 100.0f;
     float user = std::max(0.35f, float(g_settings.render_percent) / 100.0f);
     if (!guest_height) return drs * user;
     return (float(out.height) / float(guest_height)) * drs * user;

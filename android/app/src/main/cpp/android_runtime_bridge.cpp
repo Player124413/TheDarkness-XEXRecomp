@@ -1,14 +1,10 @@
-// Bridges SDK interfaces (audio/libav, audio/xaudio2, xam/voice, game/menu, gpu::CreateRenderer)
+// Bridges SDK interfaces (audio XMA/WMA decoder fallback, xam/voice, game/menu, gpu::CreateRenderer)
 // to Android native implementations.
-#include <dlfcn.h>
-
 #include <memory>
-#include <mutex>
-#include <string>
 
 #include "android_perf.h"
-#include "audio/libav.h"
-#include "audio/xaudio2.h"
+#include "audio/wma_decoder.h"
+#include "audio/xma_decoder.h"
 #include "core/log.h"
 #include "game/menu.h"
 #include "gpu/backend.h"
@@ -21,43 +17,30 @@ void android_perf_pin_guest(uint8_t core) {
 
 namespace audio {
 
-#define AV_LOAD_OPT(lib, f) ok = (f = reinterpret_cast<decltype(f)>(dlsym(lib, #f))) && ok
+struct XmaDecoder::Impl {
+    uint32_t channels = 2;
+};
 
-bool Av::Load() {
-    void* codec = dlopen("libavcodec.so", RTLD_NOW);
-    void* util = dlopen("libavutil.so", RTLD_NOW);
-    if (!codec || !util) return false;
-    bool ok = true;
-    AV_LOAD_OPT(codec, avcodec_find_decoder);
-    AV_LOAD_OPT(codec, avcodec_alloc_context3);
-    AV_LOAD_OPT(codec, avcodec_open2);
-    AV_LOAD_OPT(codec, avcodec_free_context);
-    AV_LOAD_OPT(codec, avcodec_send_packet);
-    AV_LOAD_OPT(codec, avcodec_receive_frame);
-    AV_LOAD_OPT(codec, avcodec_flush_buffers);
-    AV_LOAD_OPT(codec, av_packet_alloc);
-    AV_LOAD_OPT(codec, av_packet_free);
-    AV_LOAD_OPT(codec, av_new_packet);
-    AV_LOAD_OPT(codec, av_packet_unref);
-    AV_LOAD_OPT(util, av_frame_alloc);
-    AV_LOAD_OPT(util, av_frame_free);
-    AV_LOAD_OPT(util, av_channel_layout_default);
-    AV_LOAD_OPT(util, av_mallocz);
-    return ok;
+XmaDecoder::XmaDecoder(uint32_t /*rate*/, uint32_t channels) : impl_(std::make_unique<Impl>()) {
+    impl_->channels = channels ? channels : 2;
 }
+XmaDecoder::~XmaDecoder() = default;
+void XmaDecoder::Packet(const uint8_t* /*packet*/, std::vector<int16_t>& pcm) {
+    // Outputs silence until ARM64 FFmpeg (libavcodec/libavutil) is bundled in Milestone 3.
+    pcm.insert(pcm.end(), 512u * impl_->channels, 0);
+}
+void XmaDecoder::Jump() {}
 
-const Av* Libav() {
-    static Av av;
-    static bool loaded = false;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        loaded = av.Load();
-        if (!loaded) {
-            LOGR("audio: optional libavcodec.so/libavutil.so not bundled; XMA/WMA will output silence until FFmpeg ARM64 is added");
-        }
-    });
-    return loaded ? &av : nullptr;
+struct WmaDecoder::Impl {
+    uint32_t channels = 2;
+};
+
+WmaDecoder::WmaDecoder(const Format& format) : impl_(std::make_unique<Impl>()) {
+    impl_->channels = format.channels ? format.channels : 2;
 }
+WmaDecoder::~WmaDecoder() = default;
+void WmaDecoder::Packet(const uint8_t* /*packet*/, std::vector<int16_t>& /*pcm*/) {}
+void WmaDecoder::Jump() {}
 
 }  // namespace audio
 

@@ -78,11 +78,9 @@ set(RUNTIME_SOURCES
     ${SDK_DIR}/runtime/xdk/xaudio2.cpp
     ${SDK_DIR}/runtime/xdk/xma.cpp
 
-    # Audio (XMA/WMA mixers; XAudio2 sink + optional libav loader provided by Android bridge)
+    # Audio (XMA/WMA mixers; XAudio2 sink + optional XMA/WMA fallback provided by Android bridge)
     ${SDK_DIR}/runtime/audio/song_player.cpp
-    ${SDK_DIR}/runtime/audio/wma_decoder.cpp
     ${SDK_DIR}/runtime/audio/xma.cpp
-    ${SDK_DIR}/runtime/audio/xma_decoder.cpp
 
     # GPU core (Vulkan backend adapter in Milestone 1; full vulkan.cpp + SPIR-V compiler in Milestone 2)
     ${SDK_DIR}/runtime/gpu/latency.cpp
