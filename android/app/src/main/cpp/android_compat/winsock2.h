@@ -1,5 +1,6 @@
 #pragma once
 // Android compatibility additions on top of sdk/harness/compat/winsock2.h
+#include <windows.h>
 #include_next <winsock2.h>
 
 inline void ws_clr(SOCKET s, ws_fd_set* p) {
