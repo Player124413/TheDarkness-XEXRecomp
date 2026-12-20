@@ -140,7 +140,7 @@ jobs:
           esac
           cat "$LOG"
           if [ "$RC" -ne 0 ]; then
-            ERR=$(grep -iE '^e:|error:|FAILED|FAILURE:|unresolved|undefined|no member|cannot find|incompatible|duplicate|not found|type mismatch|argument type' "$LOG" | tail -n 30 | tr '\n' ' ' | cut -c1-1200)
+            ERR=$(grep -iE '^e:|ld\.lld:|undefined symbol|duplicate symbol|error:|FAILED|FAILURE:|unresolved|no member|cannot find|incompatible|not found|type mismatch|argument type' "$LOG" | grep -v 'clang++ --target=' | tail -n 30 | tr '\n' ' ' | cut -c1-1200)
             echo "::error title=BuildErrors::$ERR"
             exit "$RC"
           fi
