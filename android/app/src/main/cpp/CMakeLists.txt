@@ -42,9 +42,7 @@ set(RUNTIME_SOURCES
     # CPU dispatch & runtime helpers (exports ppc_* symbols + loads libdarkness_code.so)
     ${SDK_DIR}/runtime/cpu/dispatch.cpp
 
-    # Core (excluding SDL3 input.cpp and log.cpp — Android provides logcat + multitouch/gyro bridges)
-    ${SDK_DIR}/runtime/core/keystrokes.cpp
-    ${SDK_DIR}/runtime/core/pc_input.cpp
+    # Core: Android provides logcat (android_platform.cpp) + input/keystrokes/pc_input (android_input.cpp)
 
     # Xbox 360 Kernel
     ${SDK_DIR}/runtime/kernel/boot.cpp
@@ -119,6 +117,7 @@ add_library(darkness_android SHARED ${RUNTIME_SOURCES})
 
 target_include_directories(darkness_android PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/android_compat
     ${SDK_DIR}/runtime
     ${REPO_ROOT}/src
     ${SYMBOLS_INCLUDE}

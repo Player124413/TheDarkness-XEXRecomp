@@ -1,0 +1,88 @@
+#pragma once
+// Android compatibility additions on top of sdk/harness/compat/windows.h
+#include_next <windows.h>
+
+#include <cstdint>
+#include <cstring>
+#include <cwchar>
+
+#ifndef DWORD
+typedef uint32_t DWORD;
+#endif
+#ifndef BYTE
+typedef uint8_t BYTE;
+#endif
+#ifndef WORD
+typedef uint16_t WORD;
+#endif
+#ifndef CP_UTF8
+#define CP_UTF8 65001
+#endif
+
+// Minimal UTF-8 <-> UTF-16/wchar_t conversion helpers for src/game/key_binds.cpp and key_glyphs.cpp
+inline int WideCharToMultiByte(UINT /*cp*/, DWORD /*flags*/, const wchar_t* src, int src_len,
+                               char* dst, int dst_len, const char*, BOOL*) {
+    if (!src) return 0;
+    int len = src_len < 0 ? int(std::wcslen(src)) : src_len;
+    int out = 0;
+    for (int i = 0; i < len; ++i) {
+        uint32_t cp = uint32_t(src[i]);
+        char buf[4];
+        int n = 0;
+        if (cp < 0x80) {
+            buf[0] = char(cp);
+            n = 1;
+        } else if (cp < 0x800) {
+            buf[0] = char(0xC0 | (cp >> 6));
+            buf[1] = char(0x80 | (cp & 0x3F));
+            n = 2;
+        } else if (cp < 0x10000) {
+            buf[0] = char(0xE0 | (cp >> 12));
+            buf[1] = char(0x80 | ((cp >> 6) & 0x3F));
+            buf[2] = char(0x80 | (cp & 0x3F));
+            n = 3;
+        } else {
+            buf[0] = char(0xF0 | (cp >> 18));
+            buf[1] = char(0x80 | ((cp >> 12) & 0x3F));
+            buf[2] = char(0x80 | ((cp >> 6) & 0x3F));
+            buf[3] = char(0x80 | (cp & 0x3F));
+            n = 4;
+        }
+        if (dst_len == 0) {
+            out += n;
+        } else {
+            if (out + n > dst_len) break;
+            std::memcpy(dst + out, buf, size_t(n));
+            out += n;
+        }
+    }
+    return out;
+}
+
+inline int MultiByteToWideChar(UINT /*cp*/, DWORD /*flags*/, const char* src, int src_len,
+                               wchar_t* dst, int dst_len) {
+    if (!src) return 0;
+    int len = src_len < 0 ? int(std::strlen(src)) : src_len;
+    int i = 0, out = 0;
+    while (i < len) {
+        uint8_t c = uint8_t(src[i++]);
+        uint32_t cp = c;
+        if ((c & 0xE0) == 0xC0 && i < len) {
+            cp = ((c & 0x1F) << 6) | (uint8_t(src[i++]) & 0x3F);
+        } else if ((c & 0xF0) == 0xE0 && i + 1 < len) {
+            cp = ((c & 0x0F) << 12) | ((uint8_t(src[i]) & 0x3F) << 6) | (uint8_t(src[i + 1]) & 0x3F);
+            i += 2;
+        } else if ((c & 0xF8) == 0xF0 && i + 2 < len) {
+            cp = ((c & 0x07) << 18) | ((uint8_t(src[i]) & 0x3F) << 12) |
+                 ((uint8_t(src[i + 1]) & 0x3F) << 6) | (uint8_t(src[i + 2]) & 0x3F);
+            i += 3;
+        }
+        if (dst_len == 0) {
+            ++out;
+        } else {
+            if (out >= dst_len) break;
+            dst[out++] = wchar_t(cp);
+        }
+    }
+    return out;
+}
