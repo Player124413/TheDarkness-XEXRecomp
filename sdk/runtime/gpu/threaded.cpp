@@ -368,11 +368,18 @@ void Detach(Command& c, bool whole) {
 
 // a big endian fence stored at where, unless a later one is there already
 void PassFence(uint32_t* where, uint32_t value) {
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
     std::atomic_ref<uint32_t> at(*where);
     uint32_t now = at.load(std::memory_order_relaxed);
     auto later = [&] { return int32_t(__builtin_bswap32(value) - __builtin_bswap32(now)) > 0; };
     while (later() && !at.compare_exchange_weak(now, value, std::memory_order_release)) {
     }
+#else
+    uint32_t now = __atomic_load_n(where, __ATOMIC_RELAXED);
+    auto later = [&] { return int32_t(__builtin_bswap32(value) - __builtin_bswap32(now)) > 0; };
+    while (later() && !__atomic_compare_exchange_n(where, &now, value, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+#endif
 }
 
 class ThreadedBackend final : public Backend {

@@ -23,6 +23,20 @@ typedef uint16_t WORD;
 #ifndef MAX_COMPUTERNAME_LENGTH
 #define MAX_COMPUTERNAME_LENGTH 64
 #endif
+#ifndef MAX_PATH
+#define MAX_PATH 260
+#endif
+#ifndef THREAD_PRIORITY_HIGHEST
+#define THREAD_PRIORITY_HIGHEST 2
+#endif
+
+inline void Sleep(DWORD ms) { usleep(useconds_t(ms) * 1000u); }
+inline BOOL SetThreadPriority(HANDLE, int) { return 1; }
+inline DWORD GetModuleFileNameW(HMODULE, wchar_t* buf, DWORD size) {
+    if (!buf || !size) return 0;
+    buf[0] = L'\0';
+    return 0;
+}
 
 inline uint64_t GetTickCount64() {
     struct timespec ts{};
