@@ -113,23 +113,26 @@ jobs:
         env:
           BUILD_MODE: ${{ inputs.build_mode || 'both' }}
         run: |
-          set -o pipefail
+          set +e
           LOG=/tmp/gradle_build.log
           case "$BUILD_MODE" in
             debug)
-              gradle assembleDebug --stacktrace --no-daemon 2>&1 | tee "$LOG"
+              gradle assembleDebug --no-daemon > "$LOG" 2>&1
+              RC=$?
               ;;
             release)
-              gradle assembleRelease --stacktrace --no-daemon 2>&1 | tee "$LOG"
+              gradle assembleRelease --no-daemon > "$LOG" 2>&1
+              RC=$?
               ;;
             *)
-              gradle assembleDebug assembleRelease --stacktrace --no-daemon 2>&1 | tee "$LOG"
+              gradle assembleDebug assembleRelease --no-daemon > "$LOG" 2>&1
+              RC=$?
               ;;
           esac
-          RC=${PIPESTATUS[0]}
+          cat "$LOG"
           if [ "$RC" -ne 0 ]; then
-            echo "::error::$(grep -iE 'error:|FAILED|FAILURE:|exception|unresolved|undefined|no member|cannot find|incompatible' "$LOG" | tail -n 20 | tr '\n' ' ' | cut -c1-900)"
-            echo "::error::TAIL: $(tail -n 25 "$LOG" | tr '\n' ' ' | cut -c1-900)"
+            ERR=$(grep -iE 'error:|FAILED|FAILURE:|unresolved|undefined|no member|cannot find|incompatible|duplicate|not found' "$LOG" | tail -n 30 | tr '\n' ' ' | cut -c1-1200)
+            echo "::error title=BuildErrors::$ERR"
             exit "$RC"
           fi
 
