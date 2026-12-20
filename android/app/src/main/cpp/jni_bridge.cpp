@@ -10,7 +10,7 @@
 #include "app/app.h"
 
 namespace android_platform {
-void Initialize(const std::string& files_dir, const std::string& cache_dir);
+void Initialize(const std::string& files_dir, const std::string& cache_dir, const std::string& native_lib_dir);
 void ScanGameFiles(const std::string& game_dir);
 std::string StatusJson();
 void OnSurfaceCreated(ANativeWindow* window, int width, int height);
@@ -83,8 +83,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
 }
 
 JNIEXPORT void JNICALL
-Java_com_thedarkness_recomp_NativeBridge_nativeInit(JNIEnv* env, jclass, jstring files_dir, jstring cache_dir) {
-    android_platform::Initialize(JStr(env, files_dir), JStr(env, cache_dir));
+Java_com_thedarkness_recomp_NativeBridge_nativeInit(JNIEnv* env, jclass, jstring files_dir, jstring cache_dir, jstring native_lib_dir) {
+    android_platform::Initialize(JStr(env, files_dir), JStr(env, cache_dir), JStr(env, native_lib_dir));
 }
 
 JNIEXPORT void JNICALL

@@ -32,6 +32,7 @@
 #include "core/log.h"
 #include "cpu/dispatch.h"
 #include "gpu/vulkan_api.h"
+#include "kernel/kernel.h"
 
 namespace fs = std::filesystem;
 
@@ -95,7 +96,9 @@ struct Status {
     bool engine_running = false;
     std::string data_dir;
     std::string game_dir;
+    std::string native_lib_dir;
     std::string code_so_path;
+    std::string code_load_error;
     std::string vulkan_error;
 };
 
@@ -431,17 +434,42 @@ void RenderLoop() {
 
 }  // namespace
 
-void Initialize(const std::string& files_dir, const std::string& cache_dir) {
+static std::string JsonEsc(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') continue;
+        else out += c;
+    }
+    return out;
+}
+
+static bool ReadBinaryFile(const fs::path& p, std::vector<uint8_t>& out) {
+    std::ifstream f(p, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    auto sz = f.tellg();
+    if (sz <= 0) return false;
+    out.resize(size_t(sz));
+    f.seekg(0, std::ios::beg);
+    return bool(f.read(reinterpret_cast<char*>(out.data()), sz));
+}
+
+void Initialize(const std::string& files_dir, const std::string& cache_dir, const std::string& native_lib_dir) {
     setenv("TMPDIR", cache_dir.c_str(), 1);
     {
         std::lock_guard<std::mutex> lock(g_state_lock);
         g_status.data_dir = files_dir;
         g_status.game_dir = files_dir + "/assets";
+        g_status.native_lib_dir = native_lib_dir;
     }
     logx::Init(files_dir + "/logs", "DarknessAndroid", false);
     android_perf::Init();
     ProbeVulkanCapsOnly();
-    LOGR("Initialized Android platform: files='%s', cache='%s'", files_dir.c_str(), cache_dir.c_str());
+    LOGR("Initialized Android platform: files='%s', cache='%s', nativeLibs='%s'",
+         files_dir.c_str(), cache_dir.c_str(), native_lib_dir.c_str());
 }
 
 void ScanGameFiles(const std::string& game_dir) {
@@ -452,6 +480,7 @@ void ScanGameFiles(const std::string& game_dir) {
     g_status.has_update = false;
     g_status.has_code_so = false;
     g_status.code_so_path.clear();
+    g_status.code_load_error.clear();
 
     std::error_code ec;
     if (fs::exists(game_dir, ec) && fs::is_directory(game_dir, ec)) {
@@ -469,23 +498,36 @@ void ScanGameFiles(const std::string& game_dir) {
             }
         }
     }
-    // Also check files_dir directly and optional APK nativeLibraryDir for bundled libdarkness_code.so
-    fs::path alt_so = fs::path(g_status.data_dir) / "libdarkness_code.so";
-    if (!g_status.has_code_so && fs::exists(alt_so, ec)) {
-        g_status.has_code_so = true;
-        g_status.code_so_path = alt_so.string();
+    std::vector<std::string> candidates;
+    if (!g_status.native_lib_dir.empty()) {
+        candidates.push_back(g_status.native_lib_dir + "/libdarkness_code.so");
     }
+    candidates.push_back(g_status.data_dir + "/libdarkness_code.so");
+    candidates.push_back("libdarkness_code.so");
+
     if (!g_status.has_code_so) {
-        void* h = dlopen("libdarkness_code.so", RTLD_NOLOAD);
-        if (!h) h = dlopen("libdarkness_code.so", RTLD_LAZY);
-        if (h) {
-            g_status.has_code_so = true;
-            g_status.code_so_path = "libdarkness_code.so";
+        std::string last_err;
+        for (const std::string& path : candidates) {
+            void* h = dlopen(path.c_str(), RTLD_NOLOAD);
+            if (!h) h = dlopen(path.c_str(), RTLD_LAZY | RTLD_GLOBAL);
+            if (h) {
+                g_status.has_code_so = true;
+                g_status.code_so_path = path;
+                last_err.clear();
+                LOGR("Found & loaded compiled game code: %s", path.c_str());
+                break;
+            }
+            const char* e = dlerror();
+            last_err = path + ": " + (e ? e : "dlopen returned null");
+        }
+        if (!g_status.has_code_so) {
+            g_status.code_load_error = last_err;
+            LOGR("libdarkness_code.so not loaded (%s)", last_err.c_str());
         }
     }
-    LOGR("Scanned '%s': xex=%d iso=%d tu=%d code_so=%d",
+    LOGR("Scanned '%s': xex=%d iso=%d tu=%d code_so=%d path='%s'",
          game_dir.c_str(), int(g_status.has_xex), int(g_status.has_iso),
-         int(g_status.has_update), int(g_status.has_code_so));
+         int(g_status.has_update), int(g_status.has_code_so), g_status.code_so_path.c_str());
 }
 
 std::string StatusJson() {
@@ -497,9 +539,54 @@ std::string StatusJson() {
        << "\"hasUpdate\":" << (g_status.has_update ? "true" : "false") << ","
        << "\"hasCodeSo\":" << (g_status.has_code_so ? "true" : "false") << ","
        << "\"vulkanOk\":" << (g_status.vulkan_ok ? "true" : "false") << ","
+       << "\"engineRunning\":" << (g_status.engine_running ? "true" : "false") << ","
+       << "\"codeSoPath\":\"" << JsonEsc(g_status.code_so_path) << "\","
+       << "\"codeError\":\"" << JsonEsc(g_status.code_load_error) << "\","
        << "\"ready\":" << ((g_status.has_xex || g_status.has_iso) && g_status.has_code_so && g_status.vulkan_ok ? "true" : "false")
        << "}";
     return os.str();
+}
+
+static bool TryBootRealGame() {
+    std::string code_so, game_dir, data_dir;
+    bool has_xex = false;
+    {
+        std::lock_guard<std::mutex> lock(g_state_lock);
+        if (g_status.engine_running) return true;
+        code_so = g_status.code_so_path;
+        game_dir = g_status.game_dir;
+        data_dir = g_status.data_dir;
+        has_xex = g_status.has_xex;
+    }
+    if (code_so.empty() || !has_xex) return false;
+
+    if (!dispatch::Load(code_so)) {
+        std::lock_guard<std::mutex> lock(g_state_lock);
+        g_status.code_load_error = dispatch::LastLoadError();
+        return false;
+    }
+    std::vector<uint8_t> xex_bytes, tu_bytes;
+    if (!ReadBinaryFile(fs::path(game_dir) / "default.xex", xex_bytes)) {
+        LOGE("boot: failed to read %s/default.xex", game_dir.c_str());
+        return false;
+    }
+    // Optional Title Update package
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(game_dir, ec)) {
+        if (!e.is_regular_file()) continue;
+        std::string n = e.path().filename().string();
+        if (n.rfind("TU_", 0) == 0) {
+            ReadBinaryFile(e.path(), tu_bytes);
+            break;
+        }
+    }
+    if (!kernel::Boot(xex_bytes, tu_bytes, "default.xex", game_dir, data_dir)) {
+        LOGE("boot: kernel::Boot failed");
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_state_lock);
+    g_status.engine_running = true;
+    return true;
 }
 
 void OnSurfaceCreated(ANativeWindow* window, int width, int height) {
@@ -514,7 +601,12 @@ void OnSurfaceCreated(ANativeWindow* window, int width, int height) {
 
     if (!g_running.exchange(true)) {
         g_paused.store(false);
-        g_render_thread = std::thread(RenderLoop);
+        g_render_thread = std::thread([] {
+            if (TryBootRealGame()) {
+                LOGR("Real game runtime booted! Waiting on guest exit...");
+            }
+            RenderLoop();
+        });
     } else {
         g_paused.store(false);
     }
@@ -553,20 +645,6 @@ uint32_t SurfaceWidth() { return g_surface_w.load(); }
 uint32_t SurfaceHeight() { return g_surface_h.load(); }
 
 }  // namespace android_platform
-
-namespace app {
-
-const GameInfo kGame = {
-    .title = L"The Darkness",
-    .short_title = L"Darkness",
-    .name = L"Darkness",
-    .log = "Darkness",
-    .settings = "settings.toml",
-    .splash = L"splash",
-    .missing = L"Import default.xex or your .iso image in the launcher.",
-    .images = {{"default.xex", "Darkness"}},
-    .shader_files = {"System\\Xenon\\ProgramCache.xpc"},
-};
 
 static Settings g_settings;
 static std::recursive_mutex g_ui_lock;

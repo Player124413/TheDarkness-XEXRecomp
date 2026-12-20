@@ -55,7 +55,7 @@ object NativeBridge {
         }
     }
 
-    external fun nativeInit(filesDir: String, cacheDir: String)
+    external fun nativeInit(filesDir: String, cacheDir: String, nativeLibDir: String)
     external fun nativeScanGameFiles(gameDir: String)
     external fun nativeGetStatusJson(): String
     external fun nativeGetDiagnosticsJson(): String

@@ -62,6 +62,18 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
+      - name: Fetch tomlplusplus & generate image_symbols.h
+        run: |
+          set -euo pipefail
+          if [ ! -d third_party/tomlplusplus/include ]; then
+            mkdir -p third_party
+            git clone --depth 1 --branch v3.4.0 https://github.com/marzer/tomlplusplus.git third_party/tomlplusplus
+          fi
+          python3 android/tools/gen_image_symbols.py \
+            --config config/game.toml \
+            --xdk sdk/xdk \
+            --out android/app/src/main/cpp/generated_symbols/image_symbols.h
+
       - name: Compile default.xex into libdarkness_code.so (if URL provided)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.default_xex_url != '' }}
         env:
@@ -69,7 +81,7 @@ jobs:
           TU_URL: ${{ inputs.tu_url }}
         run: |
           set -euo pipefail
-          mkdir -p assets /tmp/tomlpp android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p assets android/app/src/main/jniLibs/arm64-v8a
 
           echo "Downloading default.xex from provided URL..."
           curl -fSL --retry 3 --max-time 180 "$DEFAULT_XEX_URL" -o assets/default.xex
@@ -83,13 +95,10 @@ jobs:
             UPDATE_ARG="--update assets/TU_update"
           fi
 
-          echo "Fetching tomlplusplus v3.4.0..."
-          git clone --depth 1 --branch v3.4.0 https://github.com/marzer/tomlplusplus.git /tmp/tomlpp
-
           echo "Building host xex_recomp tool..."
           mkdir -p /tmp/recomp_build
           g++ -std=c++20 -O2 -w \
-            -I sdk/runtime -I sdk/tools/recomp -I /tmp/tomlpp/include \
+            -I sdk/runtime -I sdk/tools/recomp -I third_party/tomlplusplus/include \
             sdk/tools/recomp/*.cpp sdk/runtime/xex/*.cpp sdk/runtime/kernel/crypto.cpp \
             -o /tmp/recomp_build/xex_recomp
 

@@ -193,10 +193,17 @@ bool Load(const std::filesystem::path& dll) {
     return true;
 }
 #elif defined(__ANDROID__)
+static std::string g_last_load_error;
+
+const char* LastLoadError() { return g_last_load_error.c_str(); }
+
 bool Load(const std::filesystem::path& so) {
-    void* m = dlopen(so.c_str(), RTLD_NOW | RTLD_GLOBAL);
+    g_last_load_error.clear();
+    void* m = dlopen(so.c_str(), RTLD_LAZY | RTLD_GLOBAL);
     if (!m) {
-        LOGE("dispatch: dlopen %s failed: %s", so.c_str(), dlerror());
+        const char* err = dlerror();
+        g_last_load_error = err ? err : "unknown dlopen error";
+        LOGE("dispatch: dlopen %s failed: %s", so.c_str(), g_last_load_error.c_str());
         return false;
     }
     g_mappings = reinterpret_cast<const PPCFuncMapping*>(dlsym(m, "PPCFuncMappings"));
@@ -208,15 +215,25 @@ bool Load(const std::filesystem::path& so) {
     g_exact = reinterpret_cast<const uint8_t*>(dlsym(m, "PPCExactCallees"));
     g_symbols = reinterpret_cast<const uint32_t*>(dlsym(m, "PPCSymbols"));
     if (!g_mappings || !g_import_list || !lo || !hi || !entry || !g_bodies || !g_exact || !g_symbols) {
-        LOGE("dispatch: %s is missing required PPC exports", so.c_str());
+        g_last_load_error = "missing required PPC exports in " + so.string();
+        LOGE("dispatch: %s", g_last_load_error.c_str());
         return false;
     }
+    const char* key = reinterpret_cast<const char*>(dlsym(m, "PPCSymbolsKey"));
+    if (!key || std::string_view(key) != IMAGE_SYMBOLS_KEY) {
+        LOGR("dispatch: symbols key mismatch (%s vs %s) — continuing on Android",
+             key ? key : "unmarked", IMAGE_SYMBOLS_KEY);
+    }
 #ifdef IMAGE_LAYOUT_KEYS
-    if (!TakeLayout(reinterpret_cast<const uint32_t*>(dlsym(m, "PPCLayout")))) return false;
+    if (!TakeLayout(reinterpret_cast<const uint32_t*>(dlsym(m, "PPCLayout")))) {
+        g_last_load_error = "PPCLayout mismatch in " + so.string();
+        return false;
+    }
 #endif
     g_lo = *lo;
     g_hi = *hi;
     g_entry = *entry;
+    LOGR("dispatch: loaded %s (code %08X..%08X, entry %08X)", so.c_str(), g_lo, g_hi, g_entry);
     return true;
 }
 #endif

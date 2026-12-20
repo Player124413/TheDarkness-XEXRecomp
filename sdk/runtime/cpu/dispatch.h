@@ -10,6 +10,7 @@ namespace dispatch {
 
 #if defined(_WIN32) || defined(__ANDROID__)
 bool Load(const std::filesystem::path& dll);  // the game code DLL (Windows) or .so (Android)
+const char* LastLoadError();
 #endif
 void Init();  // after the kernel and XAM exports registered
 uint32_t EntryPoint();

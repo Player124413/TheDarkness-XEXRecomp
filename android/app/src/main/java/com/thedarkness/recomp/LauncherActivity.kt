@@ -52,7 +52,7 @@ class LauncherActivity : AppCompatActivity() {
         NativeBridge.attachVibrator(this)
 
         if (NativeBridge.loaded) {
-            NativeBridge.nativeInit(filesDir.absolutePath, cacheDir.absolutePath)
+            NativeBridge.nativeInit(filesDir.absolutePath, cacheDir.absolutePath, applicationInfo.nativeLibraryDir)
             NativeBridge.nativeScanGameFiles(File(filesDir, "assets").absolutePath)
             store.pushToNative(settings)
         }
@@ -427,6 +427,7 @@ class LauncherActivity : AppCompatActivity() {
     private fun showDiagnosticsDialog() {
         val text = if (NativeBridge.loaded) {
             val d = JSONObject(NativeBridge.nativeGetDiagnosticsJson())
+            val s = JSONObject(NativeBridge.nativeGetStatusJson())
             buildString {
                 append("SoC: ${d.optString("soc")}\n")
                 append("GPU: ${d.optString("gpu")}\n")
@@ -437,7 +438,11 @@ class LauncherActivity : AppCompatActivity() {
                 append("HW BC Compression: ${d.optBoolean("bcHw")} (SW BC1-BC5 decoder ready)\n")
                 append("Push Descriptors: ${d.optBoolean("pushDesc")}\n")
                 append("Android ADPF Boost: ${d.optBoolean("adpf")}\n")
-                append("Thermal Status: ${d.optInt("thermal")}")
+                append("Thermal Status: ${d.optInt("thermal")}\n")
+                append("Code SO: ${s.optString("codeSoPath").ifEmpty { "missing" }}\n")
+                val err = s.optString("codeError")
+                if (err.isNotEmpty()) append("Code Error: $err\n")
+                append("Engine Running: ${s.optBoolean("engineRunning")}")
             }
         } else {
             "Native diagnostics unavailable."

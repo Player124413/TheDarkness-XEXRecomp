@@ -317,6 +317,9 @@ void SetProcessor(Thread& t, uint8_t processor) {
     W8(t.pcr + kPcrProcessor, processor);
 #ifdef _WIN32
     if (t.host) PlaceOnCore(t);
+#elif defined(__ANDROID__)
+    extern void android_perf_pin_guest(uint8_t core);
+    android_perf_pin_guest(processor);
 #endif
 }
 
