@@ -54,6 +54,7 @@ inline void YieldProcessor() {
     __asm__ volatile("yield" ::: "memory");
 #endif
 }
+inline void _ReadWriteBarrier() { __atomic_signal_fence(__ATOMIC_SEQ_CST); }
 inline BOOL QueryPerformanceCounter(LARGE_INTEGER* out) {
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
