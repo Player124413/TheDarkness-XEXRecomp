@@ -47,6 +47,11 @@ void WmaDecoder::Jump() {}
 namespace xam {
 // Voice headset recording is optional on Android (no SDL3 audio capture dependency).
 void RegisterVoice() {}
+// Background Media Foundation music player (XMP) is replaced by stub on Android.
+bool MusicMessage(uint32_t, uint32_t, uint32_t& result) {
+    result = 0;
+    return false;
+}
 }  // namespace xam
 
 namespace menu {

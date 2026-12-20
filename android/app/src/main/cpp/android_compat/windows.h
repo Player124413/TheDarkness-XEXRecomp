@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <ctime>
+#include <unistd.h>
 
 #ifndef DWORD
 typedef uint32_t DWORD;
@@ -18,6 +20,27 @@ typedef uint16_t WORD;
 #ifndef CP_UTF8
 #define CP_UTF8 65001
 #endif
+#ifndef MAX_COMPUTERNAME_LENGTH
+#define MAX_COMPUTERNAME_LENGTH 64
+#endif
+
+inline uint64_t GetTickCount64() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1000ull + uint64_t(ts.tv_nsec) / 1000000ull;
+}
+
+inline BOOL GetComputerNameA(char* buf, DWORD* size) {
+    if (!buf || !size || *size == 0) return 0;
+    if (gethostname(buf, size_t(*size)) != 0) {
+        buf[0] = '\0';
+        *size = 0;
+        return 0;
+    }
+    buf[*size - 1] = '\0';
+    *size = DWORD(std::strlen(buf));
+    return 1;
+}
 
 // Minimal UTF-8 <-> UTF-16/wchar_t conversion helpers for src/game/key_binds.cpp and key_glyphs.cpp
 inline int WideCharToMultiByte(UINT /*cp*/, DWORD /*flags*/, const wchar_t* src, int src_len,

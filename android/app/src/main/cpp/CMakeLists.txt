@@ -58,11 +58,10 @@ set(RUNTIME_SOURCES
     ${SDK_DIR}/runtime/kernel/xbdm.cpp
     ${SDK_DIR}/runtime/kernel/xboxkrnl.cpp
 
-    # Xbox 360 XAM (excluding SDL3 voice.cpp — Android bridge provides RegisterVoice)
+    # Xbox 360 XAM (excluding SDL3 voice.cpp and Media Foundation music.cpp)
     ${SDK_DIR}/runtime/xam/achievements.cpp
     ${SDK_DIR}/runtime/xam/content.cpp
     ${SDK_DIR}/runtime/xam/input.cpp
-    ${SDK_DIR}/runtime/xam/music.cpp
     ${SDK_DIR}/runtime/xam/net.cpp
     ${SDK_DIR}/runtime/xam/notify.cpp
     ${SDK_DIR}/runtime/xam/stats.cpp
