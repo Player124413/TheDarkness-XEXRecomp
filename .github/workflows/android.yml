@@ -148,25 +148,36 @@ jobs:
       - name: Precompile SPIR-V Shaders with Linux DXC
         if: steps.cache-spirv.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
-          mkdir -p android/app/src/main/assets/share /tmp/dxc /tmp/precomp
-          cp share/microcode_all.bin share/recipes_all.bin android/app/src/main/assets/share/
-          DXC_URL=$(curl -fsSL https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest \
-            | python3 -c "import json,sys; d=json.load(sys.stdin); print(next(a['browser_download_url'] for a in d['assets'] if 'linux_dxc' in a['name'] and a['name'].endswith('.tar.gz')))")
-          echo "Downloading DXC from $DXC_URL"
-          curl -fSL --retry 3 "$DXC_URL" | tar -xz -C /tmp/dxc
-          DXC_BIN=$(find /tmp/dxc -type f -name dxc | head -n 1)
-          chmod +x "$DXC_BIN"
-          export LD_LIBRARY_PATH="$(dirname "$DXC_BIN")/../lib:${LD_LIBRARY_PATH:-}"
-          g++ -std=c++20 -O2 -w \
-            -I sdk/runtime -I android/app/src/main/cpp/android_compat -I sdk/harness/compat \
-            android/tools/precompile_spirv.cpp \
-            sdk/runtime/gpu/shaders.cpp \
-            sdk/runtime/gpu/recipes.cpp \
-            sdk/runtime/gpu/xenos_format.cpp \
-            -pthread -o /tmp/precomp/precompile_spirv
-          /tmp/precomp/precompile_spirv share sdk/runtime/gpu/vulkan.cpp "$DXC_BIN" android/app/src/main/assets/share/shaders_spirv.bin
-          ls -lh android/app/src/main/assets/share/
+          set +e
+          LOG=/tmp/precomp.log
+          (
+            set -euo pipefail
+            mkdir -p android/app/src/main/assets/share /tmp/dxc /tmp/precomp
+            cp share/microcode_all.bin share/recipes_all.bin android/app/src/main/assets/share/
+            DXC_URL="https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz"
+            echo "Downloading DXC from $DXC_URL"
+            curl -fSL --retry 3 "$DXC_URL" | tar -xz -C /tmp/dxc
+            DXC_BIN=$(find /tmp/dxc -type f -name dxc | head -n 1)
+            chmod +x "$DXC_BIN"
+            export LD_LIBRARY_PATH="$(dirname "$DXC_BIN")/../lib:${LD_LIBRARY_PATH:-}"
+            "$DXC_BIN" --version || true
+            g++ -std=c++20 -O2 -w \
+              -I sdk/runtime -I android/app/src/main/cpp/android_compat -I sdk/harness/compat \
+              android/tools/precompile_spirv.cpp \
+              sdk/runtime/gpu/shaders.cpp \
+              sdk/runtime/gpu/recipes.cpp \
+              sdk/runtime/gpu/xenos_format.cpp \
+              -pthread -o /tmp/precomp/precompile_spirv
+            /tmp/precomp/precompile_spirv share sdk/runtime/gpu/vulkan.cpp "$DXC_BIN" android/app/src/main/assets/share/shaders_spirv.bin
+            ls -lh android/app/src/main/assets/share/
+          ) > "$LOG" 2>&1
+          RC=$?
+          cat "$LOG"
+          if [ "$RC" -ne 0 ]; then
+            ERR=$(tail -n 30 "$LOG" | tr '\n' ' ' | cut -c1-1200)
+            echo "::error title=PrecompErrors::$ERR"
+            exit "$RC"
+          fi
 
       - name: Compile default.xex into libdarkness_code.so (if URL provided)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.default_xex_url != '' }}
