@@ -2,10 +2,12 @@
 // Android compatibility additions on top of sdk/harness/compat/windows.h
 #include_next <windows.h>
 
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
 #include <ctime>
+#include <sched.h>
 #include <unistd.h>
 
 #ifndef DWORD
@@ -16,6 +18,17 @@ typedef uint8_t BYTE;
 #endif
 #ifndef WORD
 typedef uint16_t WORD;
+#endif
+#ifndef LONG
+typedef int32_t LONG;
+#endif
+#ifndef LPSTR
+typedef char* LPSTR;
+#endif
+#ifndef LARGE_INTEGER
+union LARGE_INTEGER {
+    int64_t QuadPart;
+};
 #endif
 #ifndef CP_UTF8
 #define CP_UTF8 65001
@@ -32,6 +45,36 @@ typedef uint16_t WORD;
 
 inline void Sleep(DWORD ms) { usleep(useconds_t(ms) * 1000u); }
 inline BOOL SetThreadPriority(HANDLE, int) { return 1; }
+inline BOOL SwitchToThread() {
+    sched_yield();
+    return 1;
+}
+inline void YieldProcessor() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ volatile("yield" ::: "memory");
+#endif
+}
+inline BOOL QueryPerformanceCounter(LARGE_INTEGER* out) {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (out) out->QuadPart = int64_t(ts.tv_sec) * 1000000000ll + int64_t(ts.tv_nsec);
+    return 1;
+}
+inline BOOL QueryPerformanceFrequency(LARGE_INTEGER* out) {
+    if (out) out->QuadPart = 1000000000ll;
+    return 1;
+}
+inline LPSTR CharUpperA(LPSTR p) {
+    uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    if (v <= 0xFFFFu) {
+        return reinterpret_cast<LPSTR>(uintptr_t(std::toupper(int(v & 0xFFu))));
+    }
+    if (p) {
+        for (char* s = p; *s; ++s) *s = char(std::toupper(static_cast<unsigned char>(*s)));
+    }
+    return p;
+}
+inline int GetKeyNameTextW(LONG, wchar_t*, int) { return 0; }
 inline DWORD GetModuleFileNameW(HMODULE, wchar_t* buf, DWORD size) {
     if (!buf || !size) return 0;
     buf[0] = L'\0';
