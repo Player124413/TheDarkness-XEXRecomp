@@ -1842,9 +1842,17 @@ VkPresentModeKHR VulkanBackend::PresentMode(bool vsync) const {
     vkGetPhysicalDeviceSurfacePresentModesKHR(physical_, surface_, &n, nullptr);
     std::vector<VkPresentModeKHR> modes(n);
     vkGetPhysicalDeviceSurfacePresentModesKHR(physical_, surface_, &n, modes.data());
+#ifdef __ANDROID__
+    // On Android, MAILBOX is tear-free and reliable; IMMEDIATE can drop/blank frames on some
+    // vendor compositors. Prefer MAILBOX -> FIFO -> IMMEDIATE.
+    for (VkPresentModeKHR m : {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR}) {
+        if (std::find(modes.begin(), modes.end(), m) != modes.end()) return m;
+    }
+#else
     for (VkPresentModeKHR m : {VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR}) {
         if (std::find(modes.begin(), modes.end(), m) != modes.end()) return m;
     }
+#endif
     return VK_PRESENT_MODE_FIFO_KHR;
 }
 
@@ -1934,9 +1942,9 @@ bool VulkanBackend::CreateSwapChain() {
     ci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
                           ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
                           : caps.currentTransform;
-    LOGR("Vulkan: swapchain %ux%u (currentExtent=%ux%u, currentTransform=0x%x, preTransform=0x%x)",
+    LOGR("Vulkan: swapchain %ux%u (currentExtent=%ux%u, currentTransform=0x%x, preTransform=0x%x, mode=%d, fmt=%u)",
          w, h, caps.currentExtent.width, caps.currentExtent.height,
-         uint32_t(caps.currentTransform), uint32_t(ci.preTransform));
+         uint32_t(caps.currentTransform), uint32_t(ci.preTransform), int(ci.presentMode), uint32_t(ci.imageFormat));
 #else
     ci.preTransform = caps.currentTransform;
 #endif
@@ -2502,8 +2510,12 @@ void VulkanBackend::Transition(Image& img, VkImageLayout to) {
     bool depth = img.aspect & VK_IMAGE_ASPECT_DEPTH_BIT;
     Use src = UseOf(img.layout, depth);
     Use dst = UseOf(to, depth);
-    // presenting waits on the submit's semaphore, nothing in the queue after it
+    // presenting waits on the submit's semaphore; use BOTTOM_OF_PIPE on Android for Vulkan 1.1 sync2 shims
+#ifdef __ANDROID__
+    if (to == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) dst = {VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, VK_ACCESS_2_NONE};
+#else
     if (to == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) dst = {VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE};
+#endif
     VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     b.srcStageMask = src.stage;
     b.srcAccessMask = src.access;
@@ -4912,6 +4924,8 @@ void VulkanBackend::ShowFrame(const xenos::TextureFetch& t) {
     uint32_t index = 0;
     bool shown = ResizeSwap() && Acquire(index);
     if (!shown) {
+        static int s_skip_log = 0;
+        if (s_skip_log++ < 5) LOGE("Vulkan: ShowFrame skipped (ResizeSwap/Acquire failed)");
         Submit(false);
         return;
     }
@@ -4920,7 +4934,7 @@ void VulkanBackend::ShowFrame(const xenos::TextureFetch& t) {
     ClearSwapImage(bb);
     auto resolved = resolved_.find(ResolvedKey(t.base, 0));
     static int s_show_diag = 0;
-    const bool log_show = s_show_diag < 3;
+    static const char* s_last_src = "";
     const char* src_kind = "none";
     if (resolved != resolved_.end() && resolved->second.img.image) {
         Resolved& r = resolved->second;
@@ -4933,10 +4947,11 @@ void VulkanBackend::ShowFrame(const xenos::TextureFetch& t) {
         BlitToSwap(View(tex->img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), t.width, t.height, index);
         src_kind = "texture";
     }
-    if (log_show) {
+    if (s_show_diag < 3 || std::strcmp(src_kind, s_last_src) != 0) {
         ++s_show_diag;
-        LOGR("Vulkan: ShowFrame #%d src=%s front_base=0x%X size=%ux%u swap=%ux%u fmt=%u",
-             s_show_diag, src_kind, t.base, t.width, t.height, bb.w, bb.h, uint32_t(swap_format_));
+        s_last_src = src_kind;
+        LOGR("Vulkan: ShowFrame #%d src=%s front_base=0x%X size=%ux%u swap=%ux%u fmt=%u resolved_n=%zu",
+             s_show_diag, src_kind, t.base, t.width, t.height, bb.w, bb.h, uint32_t(swap_format_), resolved_.size());
     }
     // a screenshot is copied out with the frame and read once the queue has run it
     bool shot = g_screenshot.exchange(false) && swap_copies_ &&
@@ -4963,6 +4978,11 @@ void VulkanBackend::ShowFrame(const xenos::TextureFetch& t) {
     // render time on this thread came between, and the frames reached the screen 12.6 to 20.7 ms apart at a cap of 60
     VkResult r = vkQueuePresentKHR(queue_, &pi);
 #ifdef __ANDROID__
+    static int s_subopt_log = 0;
+    if (r != VK_SUCCESS && s_subopt_log < 5) {
+        ++s_subopt_log;
+        LOGR("Vulkan: vkQueuePresentKHR returned %d (idx=%u)", int(r), index);
+    }
     if (r == VK_ERROR_OUT_OF_DATE_KHR) swap_stale_ = true;
 #else
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) swap_stale_ = true;
