@@ -48,6 +48,7 @@
 namespace android_perf {
 void BeginFrame();
 void EndFrame();
+void PinRenderThread();
 }  // namespace android_perf
 #endif
 #include "kernel/memory.h"
@@ -1478,6 +1479,9 @@ void VulkanBackend::OpenGuestMemory() {
 bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     guest_w_ = width;
     guest_h_ = height;
+#ifdef __ANDROID__
+    android_perf::PinRenderThread();
+#endif
     if (!LoadVulkan()) {
         LOGE("Vulkan: vulkan-1.dll not found");
         return false;
@@ -1491,7 +1495,11 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     Begin();
     CreateDummies();
     CreateSamplers();
-    if (!EnsurePass(Pass::Resolve, VK_FORMAT_R8G8B8A8_UNORM) || !InitUi()) return false;
+    if (!EnsurePass(Pass::Resolve, VK_FORMAT_R8G8B8A8_UNORM)) {
+        LOGE("Vulkan: EnsurePass(Resolve) failed during Init");
+        return false;
+    }
+    if (!InitUi()) return false;
     scale_ = std::min(app::RenderScale(guest_h_), float(max_size_) / float(std::max(guest_w_, guest_h_)));
     msaa_set_ = app::Get().msaa;
     msaa_ = Samples(msaa_set_);
@@ -2076,6 +2084,15 @@ void VulkanBackend::LoadPipelineCache() {
 // the pipelines earlier runs drew with, each made once before the first frame so the driver's cache holds it for
 // today's SPIR-V, then dropped: draws make their own from the cache
 void VulkanBackend::LoadRecipes() {
+#ifdef __ANDROID__
+    // On mobile GPUs (Adreno / Turnip), synchronously compiling all ~2,300+ recipes before Frame 1
+    // causes a 30-60s+ black screen (or driver stall) while audio already plays in the background.
+    // Shaders are already precompiled in shaders_spirv.bin; let pipelines build on demand and cache
+    // into pipelines_vulkan.bin so boot is instant (< 1s) and subsequent runs reuse the driver cache.
+    PrecompileSources(ShaderTarget::Spirv);
+    LOGR("Vulkan: Android fast boot — deferred recipe prewarm (on-demand pipeline cache active)");
+    return;
+#else
     auto start = std::chrono::steady_clock::now();
     Recipes& store = Recipes::Shared();
     std::vector<Recipes::Recipe> recipes = store.Load(ShaderTarget::Spirv);
@@ -2118,6 +2135,7 @@ void VulkanBackend::LoadRecipes() {
     auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
     LOGR("Vulkan: %zu recipes, %zu variants (%zu compiled), %zu pipelines made from them in %lld ms", count,
          built.size(), compiled, made.load(), static_cast<long long>(took.count()));
+#endif
 }
 
 // written whole through a temporary file, so a crash mid write keeps the last one; on a build thread unless waited
@@ -4979,8 +4997,13 @@ void VulkanBackend::Present(const uint32_t front[6]) {
         fps_start_ = now;
     }
     if (diag::Perf()) LogPerf();
-    // new pipelines reach the cache file within a minute, the game may quit without the renderer going
-    if (pipelines_made_ != pipelines_saved_ && now - cache_saved_ > std::chrono::seconds(60)) SavePipelineCache(false);
+    // new pipelines reach the cache file quickly on Android (15s) or within a minute on desktop
+#ifdef __ANDROID__
+    constexpr auto kCacheSaveInterval = std::chrono::seconds(15);
+#else
+    constexpr auto kCacheSaveInterval = std::chrono::seconds(60);
+#endif
+    if (pipelines_made_ != pipelines_saved_ && now - cache_saved_ > kCacheSaveInterval) SavePipelineCache(false);
     ApplySettings();
 }
 
