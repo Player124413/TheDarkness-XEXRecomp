@@ -39,6 +39,8 @@ void Load() {
     std::lock_guard<std::mutex> lock(g_settings_lock);
     g_settings.renderer = Renderer::Vulkan;
     g_settings.display_mode = DisplayMode::Fullscreen;
+    // Let android_perf::PaceFrame() pace frames cleanly instead of double-stalling on FIFO VSync
+    g_settings.vsync = false;
     g_settings.async_shaders = true;
     g_settings.custom_textures = false;
     g_settings.dump_textures = false;

@@ -17,6 +17,9 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#ifdef __ANDROID__
+#include <sys/resource.h>
+#endif
 #endif
 
 namespace kernel {
@@ -351,12 +354,16 @@ void SleepHost(int64_t ns) {
 void RaiseHostThread() {
 #ifdef _WIN32
     ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#elif defined(__ANDROID__)
+    setpriority(PRIO_PROCESS, 0, -8);
 #endif
 }
 
 void RaiseFrameThread() {
 #ifdef _WIN32
     ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#elif defined(__ANDROID__)
+    setpriority(PRIO_PROCESS, 0, -4);
 #endif
 }
 

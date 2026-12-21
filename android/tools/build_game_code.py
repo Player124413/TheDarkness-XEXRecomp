@@ -165,6 +165,8 @@ def main() -> int:
         f"-{args.opt}",
         "-march=armv8-a+simd",
         "-fPIC",
+        "-fomit-frame-pointer",
+        "-DNDEBUG",
         "-ffp-contract=off",
         "-fno-math-errno",
         "-fno-strict-aliasing",

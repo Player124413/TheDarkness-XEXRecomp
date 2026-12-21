@@ -396,8 +396,10 @@ void EndFrame() {
     g_total_frames.fetch_add(1, std::memory_order_relaxed);
 
     // Dynamic Resolution Scaling (DRS) + Thermal Guard
-    // Quantized to 5% increments with conservative cooldown to avoid target recreation stutters
-    if (g_cfg.drs_enabled && g_cfg.target_fps > 0 && ms > 0.1f && ms < 500.0f) {
+    // Quantized to 5% increments with conservative cooldown to avoid target recreation stutters.
+    // Ignore severe one-shot stalls (> 120 ms) such as shader/pipeline compile spikes so resolution
+    // doesn't collapse to 40% unnecessarily.
+    if (g_cfg.drs_enabled && g_cfg.target_fps > 0 && ms > 0.1f && ms < 120.0f) {
         g_drs_ema_ms = g_drs_ema_ms * 0.85f + ms * 0.15f;
         const float budget_ms = 1000.0f / float(g_cfg.target_fps);
 

@@ -780,7 +780,11 @@ void LogPerf() {
     Perf& p = g_perf;
     p.frames++;
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - p.start).count();
+#ifdef __ANDROID__
+    if (secs < 3.0) return;
+#else
     if (secs < 1) return;
+#endif
     double n = p.frames;
     constexpr double kMb = 1048576.0;
     LOGR("perf: %.1f fps, %.2f ms/frame | per frame %.0f draws, %.1f resolves, %.1f clears, %.1f texture uploads "
@@ -4996,7 +5000,11 @@ void VulkanBackend::Present(const uint32_t front[6]) {
         fps_frames_ = 0;
         fps_start_ = now;
     }
+#ifdef __ANDROID__
+    LogPerf();
+#else
     if (diag::Perf()) LogPerf();
+#endif
     // new pipelines reach the cache file quickly on Android (15s) or within a minute on desktop
 #ifdef __ANDROID__
     constexpr auto kCacheSaveInterval = std::chrono::seconds(15);

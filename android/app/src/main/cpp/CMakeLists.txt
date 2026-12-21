@@ -180,8 +180,10 @@ target_compile_options(darkness_android PRIVATE
     -Wno-unused-parameter
     -Wno-unused-function
     -Wno-missing-field-initializers
-    $<$<CONFIG:Release>:-O2>
-    $<$<CONFIG:Release>:-fomit-frame-pointer>
+    -fomit-frame-pointer
+    $<$<CONFIG:Debug>:-O2>
+    $<$<CONFIG:Release>:-O3>
+    $<$<CONFIG:Release>:-DNDEBUG>
 )
 
 target_link_options(darkness_android PRIVATE
