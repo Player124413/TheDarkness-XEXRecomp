@@ -200,7 +200,8 @@ const char* LastLoadError() { return g_last_load_error.c_str(); }
 
 bool Load(const std::filesystem::path& so) {
     g_last_load_error.clear();
-    void* m = dlopen(so.c_str(), RTLD_LAZY | RTLD_GLOBAL);
+    void* m = dlopen(so.c_str(), RTLD_NOLOAD);
+    if (!m) m = dlopen(so.c_str(), RTLD_LAZY | RTLD_GLOBAL);
     if (!m) {
         const char* err = dlerror();
         g_last_load_error = err ? err : "unknown dlopen error";

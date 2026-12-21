@@ -12,6 +12,12 @@ object NativeBridge {
     @Volatile
     var loaded: Boolean = false
         private set
+    @Volatile
+    var codeLoaded: Boolean = false
+        private set
+    @Volatile
+    var codeLoadError: String = ""
+        private set
 
     init {
         loaded = try {
@@ -19,6 +25,17 @@ object NativeBridge {
             true
         } catch (_: UnsatisfiedLinkError) {
             false
+        }
+        if (loaded) {
+            try {
+                // Must load via System.loadLibrary so Android resolves uncompressed .so inside base.apk
+                // (useLegacyPackaging = false / Android 15 16 KB page alignment).
+                System.loadLibrary("darkness_code")
+                codeLoaded = true
+            } catch (e: UnsatisfiedLinkError) {
+                codeLoaded = false
+                codeLoadError = e.message ?: "UnsatisfiedLinkError"
+            }
         }
     }
 

@@ -113,20 +113,48 @@ def main() -> int:
         print(f"ERROR: {failed} partition(s) failed to compile.", file=sys.stderr)
         return 1
 
-    print(f"Linking {args.out} (16 KB page aligned for Android 15+)...")
+    print(f"Linking {args.out} (16 KB page aligned for Android 15+, DT_NEEDED libdarkness_android.so)...")
+    # Create a tiny stub libdarkness_android.so so ld.lld stamps DT_NEEDED: libdarkness_android.so
+    # without needing the APK's libdarkness_android.so to exist yet. On Android Bionic,
+    # System.loadLibrary("darkness_android") loads it first (RTLD_LOCAL), so this DT_NEEDED
+    # entry is mandatory for libdarkness_code.so to resolve ppc_* and strong sub_* overrides.
+    stub_dir = obj_dir / "stub_host"
+    stub_dir.mkdir(parents=True, exist_ok=True)
+    stub_c = stub_dir / "stub.c"
+    stub_so = stub_dir / "libdarkness_android.so"
+    stub_c.write_text("void __darkness_stub_anchor(void) {}\n", encoding="utf-8")
+    subprocess.run([
+        str(clang), "-shared", "-fPIC", "-x", "c", str(stub_c),
+        "-Wl,-soname,libdarkness_android.so",
+        "-Wl,-z,max-page-size=16384",
+        "-o", str(stub_so),
+    ], check=True)
+
     link_cmd = [
         str(clang),
         "-shared",
         "-o", str(args.out.resolve()),
+        "-Wl,-soname,libdarkness_code.so",
         "-Wl,-z,max-page-size=16384",
         "-Wl,--undefined-version",
         "-Wl,--allow-shlib-undefined",
         *[str(o) for o in objs],
+        f"-L{stub_dir}",
+        "-Wl,--no-as-needed",
+        "-ldarkness_android",
     ]
     proc = subprocess.run(link_cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         print(f"LINK ERROR:\n{proc.stderr}", file=sys.stderr)
         return 1
+
+    # Print DT_NEEDED / SONAME for CI verification
+    readelf = clang.parent / "llvm-readelf"
+    if readelf.exists():
+        info = subprocess.run([str(readelf), "-d", str(args.out.resolve())], capture_output=True, text=True)
+        for line in info.stdout.splitlines():
+            if "SONAME" in line or "NEEDED" in line:
+                print("  ELF:", line.strip())
 
     size_mb = args.out.resolve().stat().st_size / (1024 * 1024)
     print(f"SUCCESS: Built {args.out} ({size_mb:.2f} MB)")

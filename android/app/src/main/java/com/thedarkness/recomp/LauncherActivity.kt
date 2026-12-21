@@ -479,7 +479,9 @@ class LauncherActivity : AppCompatActivity() {
                 append("\n\nUSB path: ${GameImporter.preferredAssetsDir(this@LauncherActivity).absolutePath}")
             }
             if (!hasCode) {
-                append("\n\n${getString(R.string.status_preview_note)}")
+                val err = status.optString("codeError").ifEmpty { NativeBridge.codeLoadError }
+                if (err.isNotEmpty()) append("\n\nCode load error:\n$err")
+                else append("\n\n${getString(R.string.status_preview_note)}")
             }
         }
     }
@@ -500,7 +502,7 @@ class LauncherActivity : AppCompatActivity() {
                 append("Android ADPF Boost: ${d.optBoolean("adpf")}\n")
                 append("Thermal Status: ${d.optInt("thermal")}\n")
                 append("Code SO: ${s.optString("codeSoPath").ifEmpty { "missing" }}\n")
-                val err = s.optString("codeError")
+                val err = s.optString("codeError").ifEmpty { NativeBridge.codeLoadError }
                 if (err.isNotEmpty()) append("Code Error: $err\n")
                 append("SPIR-V Shaders: ${String.format("%.2f MB", s.optLong("shaderBytes", 0L) / (1024.0 * 1024.0))}\n")
                 append("Engine Running: ${s.optBoolean("engineRunning")}")

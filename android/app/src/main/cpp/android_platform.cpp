@@ -501,11 +501,13 @@ void ScanGameFiles(const std::string& game_dir) {
         }
     }
     std::vector<std::string> candidates;
+    // Check basename first: when useLegacyPackaging=false (Android 15 16KB aligned APK),
+    // System.loadLibrary("darkness_code") loads it directly from base.apk!
+    candidates.push_back("libdarkness_code.so");
     if (!g_status.native_lib_dir.empty()) {
         candidates.push_back(g_status.native_lib_dir + "/libdarkness_code.so");
     }
     candidates.push_back(g_status.data_dir + "/libdarkness_code.so");
-    candidates.push_back("libdarkness_code.so");
 
     if (!g_status.has_code_so) {
         std::string last_err;
@@ -513,6 +515,10 @@ void ScanGameFiles(const std::string& game_dir) {
             void* h = dlopen(path.c_str(), RTLD_NOLOAD);
             if (!h) h = dlopen(path.c_str(), RTLD_LAZY | RTLD_GLOBAL);
             if (h) {
+                if (!dlsym(h, "PPCFuncMappings")) {
+                    last_err = path + ": loaded but missing PPCFuncMappings export";
+                    continue;
+                }
                 g_status.has_code_so = true;
                 g_status.code_so_path = path;
                 last_err.clear();

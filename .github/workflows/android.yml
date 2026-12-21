@@ -250,6 +250,28 @@ jobs:
             exit "$RC"
           fi
 
+      - name: Verify libdarkness_code.so symbols against libdarkness_android.so
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.default_xex_url != '' }}
+        run: |
+          set -euo pipefail
+          NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/$NDK_VERSION}"
+          NM="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          READELF="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          CODE_SO="android/app/src/main/jniLibs/arm64-v8a/libdarkness_code.so"
+          HOST_SO=$(find android/app/build -name libdarkness_android.so | head -n 1)
+          echo "=== libdarkness_code.so DT_NEEDED / SONAME ==="
+          "$READELF" -d "$CODE_SO" | grep -E "SONAME|NEEDED"
+          echo "=== Checking host-exported PPC/sub_* symbols ==="
+          "$NM" -D --defined-only "$HOST_SO" | awk '{print $3}' | sort -u > /tmp/host_syms.txt
+          "$NM" -D --undefined-only "$CODE_SO" | awk '{print $2}' | grep -E '^(ppc_|sub_|__imp__)' | sort -u > /tmp/need_syms.txt || true
+          MISSING=$(comm -23 /tmp/need_syms.txt /tmp/host_syms.txt || true)
+          if [ -n "$MISSING" ]; then
+            echo "::warning title=MissingGameCodeSymbols::$(echo "$MISSING" | head -n 40 | tr '\n' ' ')"
+            echo "$MISSING"
+          else
+            echo "ALL ppc_*/sub_*/__imp__* symbols in libdarkness_code.so are exported by libdarkness_android.so!"
+          fi
+
       - name: Upload standalone libdarkness_code.so (if built)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.default_xex_url != '' }}
         uses: actions/upload-artifact@v4
