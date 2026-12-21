@@ -948,11 +948,16 @@ private:
     VkShaderModule Module(Variant& v);
     VkShaderModule Module(const std::vector<uint8_t>& spirv);
     bool Async() const { return app::Get().async_shaders && !cap_; }
-    // state and strip_cut only for the recipe of a pipeline made the first time
-    VkPipeline EnsurePipeline(const PipelineKey& k, const StateKey& state, bool strip_cut);
+    // state and strip_cut only for the recipe of a pipeline made the first time (and static Vulkan 1.1 fallback)
+    VkPipeline EnsurePipeline(const PipelineKey& k, const StateKey& state, bool strip_cut, VkPrimitiveTopology exact_topo);
     PipelineKey KeyOf(const RecipeState& r) const;
-    VkPipeline MakePipeline(const PipelineKey& k);
+    VkPipeline MakePipeline(const PipelineKey& k, const StateKey* state = nullptr, bool strip_cut = false,
+                            VkPrimitiveTopology exact_topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     VkPipeline EnsurePass(Pass p, VkFormat format, uint32_t samples = 1);
+    VkRenderPass EnsureCompatRenderPass(const VkFormat colors[kColorSlots], VkFormat depth, uint32_t samples);
+    VkFramebuffer EnsureCompatFramebuffer(VkRenderPass rp, const VkImageView views[kColorSlots + 1],
+                                          const VkFormat colors[kColorSlots], VkFormat depth, uint32_t w, uint32_t h);
+    void InvalidateFramebuffers(VkImageView v);
 
     // textures
     Resolved* FindResolved(const xenos::TextureFetch& t, const TextureBinding& b);
@@ -1064,6 +1069,15 @@ private:
     bool custom_border_ = false;
     bool precise_ = false;  // occlusion queries count samples, not just whether any passed
     bool robust_ = false;   // reads past a buffer's end read zero, as Direct3D's do
+    bool has_dynamic_rendering_ = true;  // false on Vulkan 1.1/1.2 without VK_KHR_dynamic_rendering -> VkRenderPass
+    bool has_full_dynamic_state_ = true; // false without VK_EXT_extended_dynamic_state{,2} -> static pipeline state
+    std::mutex compat_lock_;
+    std::unordered_map<uint64_t, VkRenderPass> compat_passes_;
+    struct CompatFb {
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkImageView views[kColorSlots + 1] = {};
+    };
+    std::unordered_map<uint64_t, CompatFb> compat_fbs_;
     VkDeviceSize ubo_align_ = 256;
     VkDeviceSize ssbo_align_ = 16;
     uint32_t max_size_ = 16384;
@@ -1231,6 +1245,7 @@ private:
         } fetch_opts[2];
         // the last pipeline, found again without a hash
         PipelineKey last_key;
+        uint64_t last_compat_hash = 0;
         VkPipeline last_pipeline = VK_NULL_HANDLE;
         Binds binds;
         // each stage's texture slots: the view and sampler a binding and fetch constant gave, while tex_epoch_ holds
@@ -1379,6 +1394,14 @@ VulkanBackend::~VulkanBackend() {
         for (auto& [key, p] : pipelines_) vkDestroyPipeline(device_, p, nullptr);
         for (auto& [key, p] : pass_pipelines_) vkDestroyPipeline(device_, p, nullptr);
         for (auto& [key, m] : pass_modules_) vkDestroyShaderModule(device_, m, nullptr);
+        for (auto& [key, cfb] : compat_fbs_) {
+            if (cfb.fb) vkDestroyFramebuffer(device_, cfb.fb, nullptr);
+        }
+        compat_fbs_.clear();
+        for (auto& [key, rp] : compat_passes_) {
+            if (rp) vkDestroyRenderPass(device_, rp, nullptr);
+        }
+        compat_passes_.clear();
         for (auto& [key, s] : samplers_) vkDestroySampler(device_, s, nullptr);
         vkDestroySampler(device_, linear_, nullptr);
         vkDestroySampler(device_, point_, nullptr);
@@ -1595,6 +1618,12 @@ bool VulkanBackend::CreateDevice() {
     VkPhysicalDeviceSynchronization2FeaturesKHR f_sync2{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
     f_sync2.synchronization2 = VK_TRUE;
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT f_eds1{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    f_eds1.extendedDynamicState = VK_TRUE;
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT f_eds2{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
+    f_eds2.extendedDynamicState2 = VK_TRUE;
     VkPhysicalDeviceTimelineSemaphoreFeaturesKHR f_tl{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR};
     f_tl.timelineSemaphore = VK_TRUE;
@@ -1602,6 +1631,9 @@ bool VulkanBackend::CreateDevice() {
     f12.timelineSemaphore = VK_TRUE;
     f12.samplerMirrorClampToEdge = mirror_once_;
 
+    bool want_dyn_ext = false;
+    bool want_eds1_ext = false;
+    bool want_eds2_ext = false;
     VkPhysicalDeviceFeatures2 want{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     void** tail = &want.pNext;
 #ifdef __ANDROID__
@@ -1621,11 +1653,24 @@ bool VulkanBackend::CreateDevice() {
             names.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
             *tail = &f_dyn;
             tail = &f_dyn.pNext;
+            want_dyn_ext = true;
         }
         if (HasExtension(ext, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) {
             names.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
             *tail = &f_sync2;
             tail = &f_sync2.pNext;
+        }
+        if (HasExtension(ext, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)) {
+            names.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+            *tail = &f_eds1;
+            tail = &f_eds1.pNext;
+            want_eds1_ext = true;
+        }
+        if (HasExtension(ext, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME)) {
+            names.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+            *tail = &f_eds2;
+            tail = &f_eds2.pNext;
+            want_eds2_ext = true;
         }
     }
     if (custom_border_) {
@@ -1670,9 +1715,18 @@ bool VulkanBackend::CreateDevice() {
         return false;
     }
     device_ready_ = true;
+    has_dynamic_rendering_ = (props_.apiVersion >= VK_API_VERSION_1_3 || want_dyn_ext) &&
+                             vkCmdBeginRendering && vkCmdEndRendering;
+    has_full_dynamic_state_ = (props_.apiVersion >= VK_API_VERSION_1_3 || (want_eds1_ext && want_eds2_ext)) &&
+                              vkCmdSetCullMode && vkCmdSetFrontFace && vkCmdSetPrimitiveTopology &&
+                              vkCmdSetPrimitiveRestartEnable && vkCmdSetDepthTestEnable &&
+                              vkCmdSetDepthWriteEnable && vkCmdSetDepthCompareOp &&
+                              vkCmdSetStencilTestEnable && vkCmdSetStencilOp && vkCmdSetDepthBiasEnable;
     vkGetDeviceQueue(device_, family_, 0, &queue_);
     LOGR("Vulkan features: anisotropy %d, wireframe %d, mirror once %d, border colours %d, precise queries %d, "
-         "robust buffers %d", aniso_, wireframe_, mirror_once_, custom_border_, precise_, robust_);
+         "robust buffers %d, dyn_render %d, full_dyn_state %d",
+         aniso_, wireframe_, mirror_once_, custom_border_, precise_, robust_,
+         has_dynamic_rendering_, has_full_dynamic_state_);
     return true;
 }
 
@@ -1778,7 +1832,10 @@ VkPresentModeKHR VulkanBackend::PresentMode(bool vsync) const {
 
 void VulkanBackend::DestroySwapImages() {
     for (Image& i : swap_images_) {
-        if (i.attach) vkDestroyImageView(device_, i.attach, nullptr);
+        if (i.attach) {
+            InvalidateFramebuffers(i.attach);
+            vkDestroyImageView(device_, i.attach, nullptr);
+        }
     }
     swap_images_.clear();
     for (VkSemaphore s : rendered_) vkDestroySemaphore(device_, s, nullptr);
@@ -2003,11 +2060,21 @@ void VulkanBackend::LoadRecipes() {
     std::atomic<size_t> made = 0;
     pool_.Run(recipes.size(), [&](size_t i) {
         if (!(recipes[i].state.flags & (kRecipePipeline | kRecipeVulkanOnly))) return;
-        PipelineKey k = KeyOf(recipes[i].state);
+        const RecipeState& r = recipes[i].state;
+        PipelineKey k = KeyOf(r);
         k.vs = &modules[uses[i].first];
         k.ps = uses[i].second == SIZE_MAX ? nullptr : &modules[uses[i].second];
         if (!k.vs->module || (k.ps && !k.ps->module)) return;
-        if (VkPipeline p = MakePipeline(k)) {
+        StateKey sk;
+        std::copy(std::begin(r.blend), std::end(r.blend), sk.blend);
+        sk.color_mask = r.color_mask;
+        sk.color_control = r.color_control;
+        sk.depth_control = r.depth_control;
+        sk.stencil = r.stencil;
+        sk.su_mode = r.su_mode;
+        sk.poly_offset[0] = r.poly_offset[0];
+        sk.poly_offset[1] = r.poly_offset[1];
+        if (VkPipeline p = MakePipeline(k, &sk, r.strip_cut != 0, VkPrimitiveTopology(k.topology))) {
             vkDestroyPipeline(device_, p, nullptr);
             made++;
         }
@@ -2117,9 +2184,15 @@ bool VulkanBackend::CreateImage(const ImageDesc& d, Image& out) {
 
 void VulkanBackend::DestroyImage(Image& i) {
     for (auto& [key, v] : i.swizzled) vkDestroyImageView(device_, v, nullptr);
-    for (size_t l = 1; l < i.layers.size(); l++) vkDestroyImageView(device_, i.layers[l], nullptr);
+    for (size_t l = 1; l < i.layers.size(); l++) {
+        InvalidateFramebuffers(i.layers[l]);
+        vkDestroyImageView(device_, i.layers[l], nullptr);
+    }
     if (i.view) vkDestroyImageView(device_, i.view, nullptr);
-    if (i.attach) vkDestroyImageView(device_, i.attach, nullptr);
+    if (i.attach) {
+        InvalidateFramebuffers(i.attach);
+        vkDestroyImageView(device_, i.attach, nullptr);
+    }
     if (i.image) vkDestroyImage(device_, i.image, nullptr);
     memory_.Free(i.mem);
     i = {};
@@ -2198,7 +2271,10 @@ void VulkanBackend::Retire(Buffer& b) {
 void VulkanBackend::DestroyGarbage(Garbage& g) {
     for (Image& i : g.images) DestroyImage(i);
     for (Buffer& b : g.buffers) DestroyBuffer(b);
-    for (VkImageView v : g.views) vkDestroyImageView(device_, v, nullptr);
+    for (VkImageView v : g.views) {
+        InvalidateFramebuffers(v);
+        vkDestroyImageView(device_, v, nullptr);
+    }
     g = {};
 }
 
@@ -2413,6 +2489,141 @@ void VulkanBackend::UploadTransition(Image& img, VkImageLayout to) {
     img.layout = to;
 }
 
+VkRenderPass VulkanBackend::EnsureCompatRenderPass(const VkFormat colors[kColorSlots], VkFormat depth,
+                                                    uint32_t samples) {
+    struct Key {
+        VkFormat colors[kColorSlots];
+        VkFormat depth;
+        uint32_t samples;
+    } key{};
+    std::copy(colors, colors + kColorSlots, key.colors);
+    key.depth = depth;
+    key.samples = samples;
+    uint64_t h = Hash64(&key, sizeof(key));
+    std::lock_guard lock(compat_lock_);
+    auto it = compat_passes_.find(h);
+    if (it != compat_passes_.end()) return it->second;
+
+    VkAttachmentDescription atts[kColorSlots + 1] = {};
+    VkAttachmentReference crefs[kColorSlots] = {};
+    uint32_t att_count = 0;
+    uint32_t color_count = 0;
+    VkSampleCountFlagBits sc = SampleBits(samples);
+    for (uint32_t i = 0; i < kColorSlots; i++) {
+        if (colors[i] != VK_FORMAT_UNDEFINED) color_count = i + 1;
+    }
+    for (uint32_t i = 0; i < color_count; i++) {
+        if (colors[i] == VK_FORMAT_UNDEFINED) {
+            crefs[i] = {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED};
+            continue;
+        }
+        VkAttachmentDescription& a = atts[att_count];
+        a.format = colors[i];
+        a.samples = sc;
+        a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        a.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        a.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        crefs[i] = {att_count, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        att_count++;
+    }
+    VkAttachmentReference dref{};
+    bool has_depth = depth != VK_FORMAT_UNDEFINED;
+    if (has_depth) {
+        VkAttachmentDescription& a = atts[att_count];
+        a.format = depth;
+        a.samples = sc;
+        a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+        a.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        a.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        dref = {att_count, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        att_count++;
+    }
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = color_count;
+    sub.pColorAttachments = color_count ? crefs : nullptr;
+    sub.pDepthStencilAttachment = has_depth ? &dref : nullptr;
+
+    VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    rpci.attachmentCount = att_count;
+    rpci.pAttachments = att_count ? atts : nullptr;
+    rpci.subpassCount = 1;
+    rpci.pSubpasses = &sub;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (vkCreateRenderPass(device_, &rpci, nullptr, &rp) != VK_SUCCESS) {
+        LOGE("Vulkan: vkCreateRenderPass compat failed");
+        rp = VK_NULL_HANDLE;
+    }
+    compat_passes_.emplace(h, rp);
+    return rp;
+}
+
+VkFramebuffer VulkanBackend::EnsureCompatFramebuffer(VkRenderPass rp, const VkImageView views[kColorSlots + 1],
+                                                     const VkFormat colors[kColorSlots], VkFormat depth,
+                                                     uint32_t w, uint32_t h) {
+    struct Key {
+        VkRenderPass rp;
+        VkImageView views[kColorSlots + 1];
+        uint32_t w;
+        uint32_t h;
+    } key{rp, {}, w, h};
+    std::copy(views, views + kColorSlots + 1, key.views);
+    uint64_t hash = Hash64(&key, sizeof(key));
+    std::lock_guard lock(compat_lock_);
+    auto it = compat_fbs_.find(hash);
+    if (it != compat_fbs_.end()) return it->second.fb;
+
+    VkImageView packed[kColorSlots + 1] = {};
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < kColorSlots; i++) {
+        if (colors[i] != VK_FORMAT_UNDEFINED) packed[n++] = views[i];
+    }
+    if (depth != VK_FORMAT_UNDEFINED) packed[n++] = views[kColorSlots];
+    VkFramebufferCreateInfo fci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fci.renderPass = rp;
+    fci.attachmentCount = n;
+    fci.pAttachments = packed;
+    fci.width = w;
+    fci.height = h;
+    fci.layers = 1;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (vkCreateFramebuffer(device_, &fci, nullptr, &fb) != VK_SUCCESS) {
+        LOGE("Vulkan: vkCreateFramebuffer compat failed (%ux%u, atts=%u)", w, h, n);
+        fb = VK_NULL_HANDLE;
+    }
+    CompatFb cfb;
+    cfb.fb = fb;
+    std::copy(views, views + kColorSlots + 1, cfb.views);
+    compat_fbs_.emplace(hash, cfb);
+    return fb;
+}
+
+void VulkanBackend::InvalidateFramebuffers(VkImageView v) {
+    if (!v || compat_fbs_.empty()) return;
+    std::lock_guard lock(compat_lock_);
+    for (auto it = compat_fbs_.begin(); it != compat_fbs_.end();) {
+        bool used = false;
+        for (VkImageView x : it->second.views) {
+            if (x == v) {
+                used = true;
+                break;
+            }
+        }
+        if (used) {
+            if (it->second.fb) vkDestroyFramebuffer(device_, it->second.fb, nullptr);
+            it = compat_fbs_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 // the instance stays open while the draws keep these targets; a new one waits for the attachment writes before it
 void VulkanBackend::BeginRendering(Image* const colors[kColorSlots], const VkImageView views[kColorSlots],
                                    Image* depth) {
@@ -2443,6 +2654,9 @@ void VulkanBackend::BeginRendering(Image* const colors[kColorSlots], const VkIma
     uint32_t count = 0;
     uint32_t w = UINT32_MAX;
     uint32_t h = UINT32_MAX;
+    VkFormat color_fmts[kColorSlots] = {};
+    VkImageView fb_views[kColorSlots + 1] = {};
+    uint32_t samples = 1;
     for (uint32_t i = 0; i < kColorSlots; i++) {
         ca[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         ca[i].imageLayout = kAttachment;
@@ -2450,11 +2664,15 @@ void VulkanBackend::BeginRendering(Image* const colors[kColorSlots], const VkIma
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         if (!colors[i]) continue;
         ca[i].imageView = views[i];
+        color_fmts[i] = colors[i]->format;
+        fb_views[i] = views[i];
+        samples = colors[i]->samples;
         count = i + 1;
         w = std::min(w, colors[i]->w);
         h = std::min(h, colors[i]->h);
     }
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
     if (depth) {
         da.imageView = depth->attach;
         da.imageLayout = kAttachment;
@@ -2462,16 +2680,30 @@ void VulkanBackend::BeginRendering(Image* const colors[kColorSlots], const VkIma
         da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         ri.pDepthAttachment = &da;
         ri.pStencilAttachment = &da;
+        depth_fmt = depth->format;
+        fb_views[kColorSlots] = depth->attach;
+        samples = depth->samples;
         w = std::min(w, depth->w);
         h = std::min(h, depth->h);
     }
-    ri.renderArea = {{0, 0}, {w, h}};
+    if (has_dynamic_rendering_) {
+        ri.renderArea = {{0, 0}, {w, h}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = count;
+        ri.pColorAttachments = ca;
+        vkCmdBeginRendering(Cmd(), &ri);
+    } else {
+        VkRenderPass rp = EnsureCompatRenderPass(color_fmts, depth_fmt, samples);
+        VkFramebuffer fb = rp ? EnsureCompatFramebuffer(rp, fb_views, color_fmts, depth_fmt, w, h) : VK_NULL_HANDLE;
+        if (!rp || !fb) return;
+        VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        rpbi.renderPass = rp;
+        rpbi.framebuffer = fb;
+        rpbi.renderArea = {{0, 0}, {w, h}};
+        vkCmdBeginRenderPass(Cmd(), &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    }
     L().open_w = w;
     L().open_h = h;
-    ri.layerCount = 1;
-    ri.colorAttachmentCount = count;
-    ri.pColorAttachments = ca;
-    vkCmdBeginRendering(Cmd(), &ri);
     L().rendering = true;
     std::copy(colors, colors + kColorSlots, L().open);
     std::copy(views, views + kColorSlots, L().open_views);
@@ -2487,7 +2719,11 @@ void VulkanBackend::BeginRendering(Image& color, VkImageView view) {
 
 void VulkanBackend::EndRendering() {
     if (!L().rendering) return;
-    vkCmdEndRendering(Cmd());
+    if (has_dynamic_rendering_) {
+        vkCmdEndRendering(Cmd());
+    } else {
+        vkCmdEndRenderPass(Cmd());
+    }
     L().rendering = false;
     std::fill(std::begin(L().open), std::end(L().open), nullptr);
     std::fill(std::begin(L().open_views), std::end(L().open_views), VK_NULL_HANDLE);
@@ -2839,13 +3075,28 @@ uint32_t ColorFormatOf(VkFormat f) {
     return 0;
 }
 
-VkPipeline VulkanBackend::EnsurePipeline(const PipelineKey& k, const StateKey& state, bool strip_cut) {
-    if (L().last_pipeline && std::memcmp(&L().last_key, &k, sizeof(k)) == 0) return L().last_pipeline;
-    uint64_t key = Hash64(&k, sizeof(k));
+VkPipeline VulkanBackend::EnsurePipeline(const PipelineKey& k, const StateKey& state, bool strip_cut,
+                                         VkPrimitiveTopology exact_topo) {
+    uint64_t compat_h = 0;
+    if (!has_full_dynamic_state_) {
+        struct StaticKey {
+            uint32_t depth_control;
+            uint32_t stencil;
+            uint32_t su_mode;
+            uint32_t topo;
+            uint32_t strip_cut;
+        } sk{state.depth_control, state.stencil, state.su_mode & ~0x00000000u, uint32_t(exact_topo), uint32_t(strip_cut)};
+        compat_h = Hash64(&sk, sizeof(sk));
+    }
+    if (L().last_pipeline && L().last_compat_hash == compat_h &&
+        std::memcmp(&L().last_key, &k, sizeof(k)) == 0) {
+        return L().last_pipeline;
+    }
+    uint64_t key = Hash64(&k, sizeof(k), compat_h);
     std::lock_guard lock(lane_lock_);
     auto [it, added] = pipelines_.try_emplace(key, VK_NULL_HANDLE);
     if (added) {
-        it->second = MakePipeline(k);
+        it->second = MakePipeline(k, &state, strip_cut, exact_topo);
         RecipeState r;
         std::copy(std::begin(state.blend), std::end(state.blend), r.blend);
         r.color_mask = state.color_mask;
@@ -2865,11 +3116,12 @@ VkPipeline VulkanBackend::EnsurePipeline(const PipelineKey& k, const StateKey& s
                                  r);
     }
     L().last_key = k;
+    L().last_compat_hash = compat_h;
     L().last_pipeline = it->second;
     return it->second;
 }
 
-// the state draws change without a new pipeline
+// the state draws change without a new pipeline (Vulkan 1.3 / EDS1+EDS2)
 constexpr VkDynamicState kDrawDynamic[] = {
     VK_DYNAMIC_STATE_VIEWPORT,          VK_DYNAMIC_STATE_SCISSOR,
     VK_DYNAMIC_STATE_BLEND_CONSTANTS,   VK_DYNAMIC_STATE_STENCIL_REFERENCE,
@@ -2882,7 +3134,16 @@ constexpr VkDynamicState kDrawDynamic[] = {
     VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
 };
 
-VkPipeline VulkanBackend::MakePipeline(const PipelineKey& k) {
+// Vulkan 1.0/1.1 core dynamic states when extended dynamic state isn't supported
+constexpr VkDynamicState kDrawDynamicCompat[] = {
+    VK_DYNAMIC_STATE_VIEWPORT,          VK_DYNAMIC_STATE_SCISSOR,
+    VK_DYNAMIC_STATE_BLEND_CONSTANTS,   VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+    VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+    VK_DYNAMIC_STATE_DEPTH_BIAS,
+};
+
+VkPipeline VulkanBackend::MakePipeline(const PipelineKey& k, const StateKey* state, bool strip_cut,
+                                       VkPrimitiveTopology exact_topo) {
     VkPipelineShaderStageCreateInfo stages[2] = {};
     uint32_t n = 0;
     auto stage = [&](VkShaderStageFlagBits bit, VkShaderModule m) {
@@ -2895,7 +3156,8 @@ VkPipeline VulkanBackend::MakePipeline(const PipelineKey& k) {
     }
     VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    ia.topology = VkPrimitiveTopology(k.topology);
+    ia.topology = has_full_dynamic_state_ ? VkPrimitiveTopology(k.topology) : exact_topo;
+    ia.primitiveRestartEnable = (!has_full_dynamic_state_ && strip_cut) ? VK_TRUE : VK_FALSE;
     VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     vp.viewportCount = vp.scissorCount = 1;
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
@@ -2905,6 +3167,25 @@ VkPipeline VulkanBackend::MakePipeline(const PipelineKey& k) {
     ms.rasterizationSamples = SampleBits(k.samples);
     ms.alphaToCoverageEnable = k.alpha_to_coverage;
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    if (!has_full_dynamic_state_ && state) {
+        uint32_t c = state->depth_control;
+        ds.depthTestEnable = Bits(c, 1, 1);
+        ds.depthWriteEnable = Bits(c, 2, 1);
+        ds.depthCompareOp = ReversedCompare(Bits(c, 4, 3));
+        ds.stencilTestEnable = Bits(c, 0, 1);
+        for (uint32_t face = 0; face < 2; face++) {
+            uint32_t at = face == 1 && Bits(c, 7, 1) ? 20 : 8;
+            VkStencilOpState& st = face == 0 ? ds.front : ds.back;
+            st.compareOp = Compare(Bits(c, at, 3));
+            st.failOp = StencilOp(Bits(c, at + 3, 3));
+            st.passOp = StencilOp(Bits(c, at + 6, 3));
+            st.depthFailOp = StencilOp(Bits(c, at + 9, 3));
+        }
+        uint32_t m = state->su_mode;
+        rs.cullMode = Bits(m, 0, 1) ? VK_CULL_MODE_FRONT_BIT : (Bits(m, 1, 1) ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
+        rs.frontFace = Bits(m, 2, 1) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.depthBiasEnable = Bits(m, 11, 2) ? VK_TRUE : VK_FALSE;
+    }
     VkPipelineColorBlendAttachmentState blend[kColorSlots] = {};
     uint32_t colors = 0;
     for (uint32_t i = 0; i < kColorSlots; i++) {
@@ -2928,13 +3209,23 @@ VkPipeline VulkanBackend::MakePipeline(const PipelineKey& k) {
     cb.attachmentCount = colors;
     cb.pAttachments = blend;
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dy.dynamicStateCount = uint32_t(std::size(kDrawDynamic));
-    dy.pDynamicStates = kDrawDynamic;
+    if (has_full_dynamic_state_) {
+        dy.dynamicStateCount = uint32_t(std::size(kDrawDynamic));
+        dy.pDynamicStates = kDrawDynamic;
+    } else {
+        dy.dynamicStateCount = uint32_t(std::size(kDrawDynamicCompat));
+        dy.pDynamicStates = kDrawDynamicCompat;
+    }
     VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     ri.colorAttachmentCount = colors;
     ri.pColorAttachmentFormats = k.colors;
     ri.depthAttachmentFormat = ri.stencilAttachmentFormat = k.depth;
-    VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
+    VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                                    has_dynamic_rendering_ ? &ri : nullptr};
+    if (!has_dynamic_rendering_) {
+        gi.renderPass = EnsureCompatRenderPass(k.colors, k.depth, k.samples);
+        if (!gi.renderPass) return VK_NULL_HANDLE;
+    }
     gi.stageCount = n;
     gi.pStages = stages;
     gi.pVertexInputState = &input;
@@ -3001,7 +3292,13 @@ VkPipeline VulkanBackend::EnsurePass(Pass p, VkFormat format, uint32_t samples) 
     VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     ri.colorAttachmentCount = 1;
     ri.pColorAttachmentFormats = &format;
-    VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
+    VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                                    has_dynamic_rendering_ ? &ri : nullptr};
+    if (!has_dynamic_rendering_) {
+        VkFormat pass_colors[kColorSlots] = {format};
+        gi.renderPass = EnsureCompatRenderPass(pass_colors, VK_FORMAT_UNDEFINED, samples);
+        if (!gi.renderPass) return VK_NULL_HANDLE;
+    }
     gi.stageCount = 2;
     gi.pStages = stages;
     gi.pVertexInputState = &input;
@@ -3876,27 +4173,31 @@ void VulkanBackend::SetDynamicState(const State& s, const StateKey& k, const Bou
         vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil[2]);
     }
     uint32_t depth[4] = {Bits(c, 1, 1), Bits(c, 2, 1), uint32_t(ReversedCompare(Bits(c, 4, 3))), Bits(c, 0, 1)};
-    if (Latch(L().binds.depth, depth)) {
-        vkCmdSetDepthTestEnable(cmd, depth[0]);
-        vkCmdSetDepthWriteEnable(cmd, depth[1]);
-        vkCmdSetDepthCompareOp(cmd, VkCompareOp(depth[2]));
-        vkCmdSetStencilTestEnable(cmd, depth[3]);
-    }
-    for (uint32_t face = 0; face < 2; face++) {
-        uint32_t at = face == 1 && Bits(c, 7, 1) ? 20 : 8;
-        uint32_t ops[4] = {Bits(c, at + 3, 3), Bits(c, at + 6, 3), Bits(c, at + 9, 3), Bits(c, at, 3)};
-        if (!Latch(L().binds.stencil_ops[face], ops)) continue;
-        VkStencilFaceFlags which = face == 0 ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FACE_BACK_BIT;
-        vkCmdSetStencilOp(cmd, which, StencilOp(ops[0]), StencilOp(ops[1]), StencilOp(ops[2]), Compare(ops[3]));
+    if (has_full_dynamic_state_) {
+        if (Latch(L().binds.depth, depth)) {
+            vkCmdSetDepthTestEnable(cmd, depth[0]);
+            vkCmdSetDepthWriteEnable(cmd, depth[1]);
+            vkCmdSetDepthCompareOp(cmd, VkCompareOp(depth[2]));
+            vkCmdSetStencilTestEnable(cmd, depth[3]);
+        }
+        for (uint32_t face = 0; face < 2; face++) {
+            uint32_t at = face == 1 && Bits(c, 7, 1) ? 20 : 8;
+            uint32_t ops[4] = {Bits(c, at + 3, 3), Bits(c, at + 6, 3), Bits(c, at + 9, 3), Bits(c, at, 3)};
+            if (!Latch(L().binds.stencil_ops[face], ops)) continue;
+            VkStencilFaceFlags which = face == 0 ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FACE_BACK_BIT;
+            vkCmdSetStencilOp(cmd, which, StencilOp(ops[0]), StencilOp(ops[1]), StencilOp(ops[2]), Compare(ops[3]));
+        }
     }
     uint32_t m = k.su_mode;
-    VkCullModeFlags cull = Bits(m, 0, 1) ? VK_CULL_MODE_FRONT_BIT : (Bits(m, 1, 1) ? VK_CULL_MODE_BACK_BIT : 0);
-    // with y flipped a counterclockwise front stays counterclockwise in Vulkan's framebuffer
-    VkFrontFace front = Bits(m, 2, 1) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    uint32_t raster[2] = {uint32_t(cull), uint32_t(front)};
-    if (Latch(L().binds.raster, raster)) {
-        vkCmdSetCullMode(cmd, cull);
-        vkCmdSetFrontFace(cmd, front);
+    if (has_full_dynamic_state_) {
+        VkCullModeFlags cull = Bits(m, 0, 1) ? VK_CULL_MODE_FRONT_BIT : (Bits(m, 1, 1) ? VK_CULL_MODE_BACK_BIT : 0);
+        // with y flipped a counterclockwise front stays counterclockwise in Vulkan's framebuffer
+        VkFrontFace front = Bits(m, 2, 1) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        uint32_t raster[2] = {uint32_t(cull), uint32_t(front)};
+        if (Latch(L().binds.raster, raster)) {
+            vkCmdSetCullMode(cmd, cull);
+            vkCmdSetFrontFace(cmd, front);
+        }
     }
     // the console's offset is in 24 bit depth units; negated for reversed depth
     bool biased = Bits(m, 11, 2);
@@ -3904,14 +4205,16 @@ void VulkanBackend::SetDynamicState(const State& s, const StateKey& k, const Bou
     float slope = biased ? -k.poly_offset[0] : 0;
     float bias[3] = {biased ? 1.0f : 0.0f, constant, slope};
     if (Latch(L().binds.bias, bias)) {
-        vkCmdSetDepthBiasEnable(cmd, biased);
+        if (has_full_dynamic_state_) vkCmdSetDepthBiasEnable(cmd, biased);
         vkCmdSetDepthBias(cmd, bias[1], 0, bias[2]);
     }
-    bool strip = topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
-    uint32_t topology[2] = {uint32_t(topo), uint32_t(strip)};
-    if (Latch(L().binds.topology, topology)) {
-        vkCmdSetPrimitiveTopology(cmd, topo);
-        vkCmdSetPrimitiveRestartEnable(cmd, strip);
+    if (has_full_dynamic_state_) {
+        bool strip = topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        uint32_t topology[2] = {uint32_t(topo), uint32_t(strip)};
+        if (Latch(L().binds.topology, topology)) {
+            vkCmdSetPrimitiveTopology(cmd, topo);
+            vkCmdSetPrimitiveRestartEnable(cmd, strip);
+        }
     }
 }
 
@@ -4144,7 +4447,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     pk.topology = uint32_t(TopologyClass(topo));
     pk.wireframe = wireframe_ && Bits(k.su_mode, 3, 2) && Bits(k.su_mode, 5, 3) == 1;
     bool strip = topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
-    VkPipeline pipeline = EnsurePipeline(pk, k, strip && Bits(s.Reg(kPaSuScModeCntl), 21, 1));
+    VkPipeline pipeline = EnsurePipeline(pk, k, strip && Bits(s.Reg(kPaSuScModeCntl), 21, 1), topo);
     if (!pipeline) return;
     g_perf.draws++;
 

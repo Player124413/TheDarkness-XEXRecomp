@@ -251,6 +251,7 @@ const char* LoadDeviceFunctions(VkDevice device) {
 #define VK_LOAD_DEVICE(name)                                                               \
     name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name));               \
     if (!name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name "KHR")); \
+    if (!name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name "EXT")); \
     if (!name && !OptionalOnAndroid(#name) && !missing) missing = #name;
     VK_DEVICE_FUNCTIONS(VK_LOAD_DEVICE)
 #undef VK_LOAD_DEVICE
