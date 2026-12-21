@@ -13,6 +13,7 @@ namespace android_platform {
 void Initialize(const std::string& files_dir, const std::string& cache_dir, const std::string& native_lib_dir);
 void ScanGameFiles(const std::string& game_dir);
 std::string StatusJson();
+std::string ReadLogsText();
 void OnSurfaceCreated(ANativeWindow* window, int width, int height);
 void OnSurfaceChanged(int width, int height);
 void OnSurfaceDestroyed();
@@ -95,6 +96,11 @@ Java_com_thedarkness_recomp_NativeBridge_nativeScanGameFiles(JNIEnv* env, jclass
 JNIEXPORT jstring JNICALL
 Java_com_thedarkness_recomp_NativeBridge_nativeGetStatusJson(JNIEnv* env, jclass) {
     return env->NewStringUTF(android_platform::StatusJson().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_thedarkness_recomp_NativeBridge_nativeReadLogs(JNIEnv* env, jclass) {
+    return env->NewStringUTF(android_platform::ReadLogsText().c_str());
 }
 
 JNIEXPORT jstring JNICALL

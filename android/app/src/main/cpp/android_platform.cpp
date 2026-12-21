@@ -8,6 +8,10 @@
 #include <android/log.h>
 #include <android/native_window.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_android.h>
 
@@ -41,14 +45,148 @@ namespace logx {
 static std::mutex g_log_lock;
 static FILE* g_log_file = nullptr;
 static std::string g_log_path;
+static std::string g_prev_log_path;
+static std::string g_crash_path;
+static char g_crash_path_raw[512] = {};
+static char g_log_path_raw[512] = {};
+static struct sigaction g_old_sa[32];
+
+static void WriteStrFd(int fd, const char* s) {
+    if (fd >= 0 && s) (void)::write(fd, s, std::strlen(s));
+}
+
+static void WriteHexFd(int fd, uintptr_t v) {
+    char buf[20];
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (int i = 0; i < 16; ++i) {
+        int nib = int((v >> ((15 - i) * 4)) & 0xFu);
+        buf[2 + i] = char(nib < 10 ? ('0' + nib) : ('a' + (nib - 10)));
+    }
+    buf[18] = '\0';
+    WriteStrFd(fd, buf);
+}
+
+static void DumpAddrFd(int fd, const char* label, uintptr_t addr) {
+    WriteStrFd(fd, label);
+    WriteHexFd(fd, addr);
+    Dl_info info{};
+    if (addr && dladdr(reinterpret_cast<void*>(addr), &info)) {
+        if (info.dli_fname) {
+            WriteStrFd(fd, " (");
+            const char* slash = std::strrchr(info.dli_fname, '/');
+            WriteStrFd(fd, slash ? slash + 1 : info.dli_fname);
+            WriteStrFd(fd, "+");
+            WriteHexFd(fd, addr - uintptr_t(info.dli_fbase));
+            if (info.dli_sname) {
+                WriteStrFd(fd, " ");
+                WriteStrFd(fd, info.dli_sname);
+                WriteStrFd(fd, "+");
+                WriteHexFd(fd, addr - uintptr_t(info.dli_saddr));
+            }
+            WriteStrFd(fd, ")");
+        }
+    }
+    WriteStrFd(fd, "\n");
+}
+
+static const char* SigName(int sig) {
+    switch (sig) {
+        case SIGSEGV: return "SIGSEGV";
+        case SIGABRT: return "SIGABRT";
+        case SIGBUS:  return "SIGBUS";
+        case SIGILL:  return "SIGILL";
+        case SIGFPE:  return "SIGFPE";
+        case SIGTRAP: return "SIGTRAP";
+        default:      return "SIGNAL";
+    }
+}
+
+static void CrashSignalHandler(int sig, siginfo_t* si, void* uctx_void) {
+    int fds[2];
+    fds[0] = g_crash_path_raw[0] ? ::open(g_crash_path_raw, O_WRONLY | O_CREAT | O_TRUNC, 0644) : -1;
+    fds[1] = g_log_path_raw[0] ? ::open(g_log_path_raw, O_WRONLY | O_CREAT | O_APPEND, 0644) : -1;
+
+    for (int fd : fds) {
+        if (fd < 0) continue;
+        WriteStrFd(fd, "\n=== NATIVE CRASH ===\nSignal: ");
+        WriteStrFd(fd, SigName(sig));
+        WriteStrFd(fd, "\nFault addr: ");
+        WriteHexFd(fd, si ? uintptr_t(si->si_addr) : 0);
+        WriteStrFd(fd, "\n");
+#if defined(__aarch64__)
+        if (auto* uc = static_cast<ucontext_t*>(uctx_void)) {
+            const auto& mc = uc->uc_mcontext;
+            DumpAddrFd(fd, "PC: ", uintptr_t(mc.pc));
+            DumpAddrFd(fd, "LR: ", uintptr_t(mc.regs[30]));
+            WriteStrFd(fd, "SP: ");
+            WriteHexFd(fd, uintptr_t(mc.sp));
+            WriteStrFd(fd, "\nBacktrace (FP walk):\n");
+            uintptr_t fp = uintptr_t(mc.regs[29]);
+            for (int depth = 0; depth < 24 && fp && (fp & 7u) == 0; ++depth) {
+                auto* frame = reinterpret_cast<uintptr_t*>(fp);
+                uintptr_t next_fp = frame[0];
+                uintptr_t ret_pc = frame[1];
+                if (!ret_pc) break;
+                DumpAddrFd(fd, "  #", ret_pc);
+                if (next_fp <= fp || next_fp - fp > (1u << 22)) break;
+                fp = next_fp;
+            }
+        }
+#else
+        (void)uctx_void;
+#endif
+        WriteStrFd(fd, "=== END NATIVE CRASH ===\n");
+        ::fsync(fd);
+        ::close(fd);
+    }
+
+    __android_log_print(ANDROID_LOG_FATAL, "TheDarkness", "NATIVE CRASH: %s fault=%p",
+                        SigName(sig), si ? si->si_addr : nullptr);
+
+    if (sig >= 0 && sig < 32 && g_old_sa[sig].sa_sigaction &&
+        (g_old_sa[sig].sa_flags & SA_SIGINFO)) {
+        g_old_sa[sig].sa_sigaction(sig, si, uctx_void);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void InstallCrashHandlers() {
+    static bool installed = false;
+    if (installed) return;
+    installed = true;
+    const int sigs[] = {SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
+    struct sigaction sa{};
+    sa.sa_sigaction = CrashSignalHandler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    for (int s : sigs) {
+        if (s >= 0 && s < 32) sigaction(s, &sa, &g_old_sa[s]);
+    }
+}
 
 void Init(const std::string& dir, const std::string& prefix, bool append) {
     std::lock_guard<std::mutex> lock(g_log_lock);
     std::error_code ec;
     fs::create_directories(dir, ec);
     g_log_path = dir + "/" + prefix + ".log";
-    if (g_log_file) std::fclose(g_log_file);
+    g_prev_log_path = dir + "/" + prefix + ".prev.log";
+    g_crash_path = dir + "/crash_last.txt";
+    std::snprintf(g_crash_path_raw, sizeof(g_crash_path_raw), "%s", g_crash_path.c_str());
+    std::snprintf(g_log_path_raw, sizeof(g_log_path_raw), "%s", g_log_path.c_str());
+
+    if (g_log_file) {
+        std::fclose(g_log_file);
+        g_log_file = nullptr;
+    }
+    // Rotate previous session log so reopening the launcher after a crash preserves it!
+    if (!append && fs::exists(g_log_path, ec) && fs::file_size(g_log_path, ec) > 0) {
+        fs::remove(g_prev_log_path, ec);
+        fs::rename(g_log_path, g_prev_log_path, ec);
+    }
     g_log_file = std::fopen(g_log_path.c_str(), append ? "a" : "w");
+    InstallCrashHandlers();
 }
 
 void Write(Level lv, const char* fmt, ...) {
@@ -581,9 +719,12 @@ static bool TryBootRealGame() {
     }
     if (code_so.empty() || !has_xex) return false;
 
+    LOGR("boot: TryBootRealGame code_so='%s' game_dir='%s' data_dir='%s'",
+         code_so.c_str(), game_dir.c_str(), data_dir.c_str());
     if (!dispatch::Load(code_so)) {
         std::lock_guard<std::mutex> lock(g_state_lock);
         g_status.code_load_error = dispatch::LastLoadError();
+        LOGE("boot: dispatch::Load failed: %s", g_status.code_load_error.c_str());
         return false;
     }
     std::vector<uint8_t> xex_bytes, tu_bytes;
@@ -591,6 +732,7 @@ static bool TryBootRealGame() {
         LOGE("boot: failed to read %s/default.xex", game_dir.c_str());
         return false;
     }
+    LOGR("boot: read default.xex (%zu bytes)", xex_bytes.size());
     // Optional Title Update package
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(game_dir, ec)) {
@@ -598,16 +740,60 @@ static bool TryBootRealGame() {
         std::string n = e.path().filename().string();
         if (n.rfind("TU_", 0) == 0) {
             ReadBinaryFile(e.path(), tu_bytes);
+            LOGR("boot: read title update %s (%zu bytes)", n.c_str(), tu_bytes.size());
             break;
         }
     }
+    LOGR("boot: calling kernel::Boot...");
     if (!kernel::Boot(xex_bytes, tu_bytes, "default.xex", game_dir, data_dir)) {
         LOGE("boot: kernel::Boot failed");
         return false;
     }
+    LOGR("boot: kernel::Boot succeeded!");
     std::lock_guard<std::mutex> lock(g_state_lock);
     g_status.engine_running = true;
     return true;
+}
+
+static std::string TailFile(const fs::path& path, size_t max_bytes) {
+    std::error_code ec;
+    if (!fs::exists(path, ec)) return {};
+    auto sz = fs::file_size(path, ec);
+    if (ec || sz == 0) return {};
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return {};
+    if (sz > max_bytes) {
+        f.seekg(std::streamoff(sz - max_bytes), std::ios::beg);
+    }
+    std::string out(std::min<uint64_t>(sz, max_bytes), '\0');
+    f.read(out.data(), std::streamsize(out.size()));
+    return out;
+}
+
+std::string ReadLogsText() {
+    std::string data_dir;
+    {
+        std::lock_guard<std::mutex> lock(g_state_lock);
+        data_dir = g_status.data_dir;
+    }
+    if (data_dir.empty()) return "Log directory not initialized yet.";
+    fs::path logs = fs::path(data_dir) / "logs";
+    std::ostringstream os;
+
+    std::string crash = TailFile(logs / "crash_last.txt", 16384);
+    if (!crash.empty()) os << crash << "\n";
+
+    std::string jcrash = TailFile(logs / "java_crash_last.txt", 16384);
+    if (!jcrash.empty()) os << "=== JAVA CRASH ===\n" << jcrash << "\n=== END JAVA CRASH ===\n\n";
+
+    std::string prev = TailFile(logs / "DarknessAndroid.prev.log", 24576);
+    if (!prev.empty()) os << "=== PREVIOUS RUN LOG ===\n" << prev << "\n";
+
+    std::string cur = TailFile(logs / "DarknessAndroid.log", 24576);
+    if (!cur.empty()) os << "=== CURRENT RUN LOG ===\n" << cur << "\n";
+
+    std::string res = os.str();
+    return res.empty() ? "No logs recorded yet." : res;
 }
 
 void OnSurfaceCreated(ANativeWindow* window, int width, int height) {

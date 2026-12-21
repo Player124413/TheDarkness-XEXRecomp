@@ -1,6 +1,9 @@
 package com.thedarkness.recomp
 
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -100,6 +103,7 @@ class LauncherActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installJavaCrashHandler()
         store = SettingsStore(this)
         settings = store.load()
         NativeBridge.attachVibrator(this)
@@ -266,6 +270,14 @@ class LauncherActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             background = roundBg("#1E2430", "#354058", 8)
             setOnClickListener { showDiagnosticsDialog() }
+        })
+        btnRow.addView(spaceH(8))
+        btnRow.addView(Button(this).apply {
+            text = "Copy Log"
+            textSize = 11.5f
+            setTextColor(Color.WHITE)
+            background = roundBg("#2B1E28", "#6B3344", 8)
+            setOnClickListener { copyAndShowLog() }
         })
         card.addView(btnRow)
         return card
@@ -513,6 +525,84 @@ class LauncherActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle(getString(R.string.section_diagnostics))
             .setMessage(text)
+            .setPositiveButton("OK", null)
+            .setNeutralButton("Copy Log") { _, _ -> copyAndShowLog() }
+            .show()
+    }
+
+    private fun installJavaCrashHandler() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, ex ->
+            try {
+                val logsDir = File(filesDir, "logs").apply { mkdirs() }
+                val trace = buildString {
+                    append("Thread: ${thread.name}\n")
+                    append(ex.stackTraceToString())
+                }
+                File(logsDir, "java_crash_last.txt").writeText(trace)
+            } catch (_: Exception) {
+            }
+            prev?.uncaughtException(thread, ex)
+        }
+    }
+
+    private fun buildFullLogReport(): String {
+        return buildString {
+            append("=== DEVICE ===\n")
+            append("Model: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}\n")
+            append("Android: ${android.os.Build.VERSION.RELEASE} (SDK ${android.os.Build.VERSION.SDK_INT})\n")
+            if (NativeBridge.loaded) {
+                try {
+                    val d = JSONObject(NativeBridge.nativeGetDiagnosticsJson())
+                    val s = JSONObject(NativeBridge.nativeGetStatusJson())
+                    append("SoC: ${d.optString("soc")} | GPU: ${d.optString("gpu")} | Vk: ${d.optString("vulkan")}\n")
+                    append("HW BC: ${d.optBoolean("bcHw")} | PushDesc: ${d.optBoolean("pushDesc")} | ADPF: ${d.optBoolean("adpf")}\n")
+                    append("RAM: ${d.optInt("ramUsedMb")}/${d.optInt("ramTotalMb")} MB\n")
+                    append("CodeSO: ${s.optString("codeSoPath")} | Shaders: ${s.optLong("shaderBytes")} B\n")
+                    append("hasXex=${s.optBoolean("hasXex")} hasIso=${s.optBoolean("hasIso")} hasUpdate=${s.optBoolean("hasUpdate")}\n")
+                    append("codeError: ${s.optString("codeError").ifEmpty { NativeBridge.codeLoadError }}\n\n")
+                } catch (_: Exception) {
+                }
+                try {
+                    append(NativeBridge.nativeReadLogs())
+                } catch (e: Exception) {
+                    append("nativeReadLogs error: ${e.message}\n")
+                }
+            } else {
+                append("NativeBridge not loaded.\n")
+            }
+            // Append recent own-PID logcat lines for any linker/Vulkan/Abort messages
+            try {
+                val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "120", "--pid=${android.os.Process.myPid()}"))
+                val out = proc.inputStream.bufferedReader().readText()
+                if (out.isNotBlank()) {
+                    append("\n=== LOGCAT (tail) ===\n")
+                    append(out.takeLast(12000))
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun copyAndShowLog() {
+        val report = buildFullLogReport()
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("TheDarkness Log", report))
+        Toast.makeText(this, "Лог скопирован в буфер обмена (${report.length} симв.)", Toast.LENGTH_LONG).show()
+
+        val preview = if (report.length > 4000) "...\n" + report.takeLast(4000) else report
+        val tv = TextView(this).apply {
+            text = preview
+            typeface = Typeface.MONOSPACE
+            textSize = 10f
+            setTextColor(Color.parseColor("#DDDDEA"))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setTextIsSelectable(true)
+        }
+        val scroll = ScrollView(this).apply { addView(tv) }
+        AlertDialog.Builder(this)
+            .setTitle("Log (скопирован!)")
+            .setView(scroll)
             .setPositiveButton("OK", null)
             .show()
     }
