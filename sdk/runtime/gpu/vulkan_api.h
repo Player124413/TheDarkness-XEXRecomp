@@ -109,12 +109,6 @@ namespace gpu {
     X(vkAllocateDescriptorSets)         \
     X(vkUpdateDescriptorSets)           \
     X(vkCmdPipelineBarrier2)            \
-    X(vkCreateRenderPass)               \
-    X(vkDestroyRenderPass)              \
-    X(vkCreateFramebuffer)              \
-    X(vkDestroyFramebuffer)             \
-    X(vkCmdBeginRenderPass)             \
-    X(vkCmdEndRenderPass)               \
     X(vkCmdBeginRendering)              \
     X(vkCmdEndRendering)                \
     X(vkCmdBindPipeline)                \
