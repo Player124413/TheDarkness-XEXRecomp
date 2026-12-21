@@ -4853,7 +4853,12 @@ bool VulkanBackend::Acquire(uint32_t& index) {
         swap_stale_ = true;
         return false;
     }
+#ifndef __ANDROID__
+    // On Android, IDENTITY preTransform on a rotated display causes SurfaceFlinger to return
+    // VK_SUBOPTIMAL_KHR on every single frame; recreating the swapchain drains the GPU with
+    // vkDeviceWaitIdle() every frame and cuts FPS by 5x-10x. Only recreate on OUT_OF_DATE.
     if (r == VK_SUBOPTIMAL_KHR) swap_stale_ = true;
+#endif
     if (r == VK_ERROR_DEVICE_LOST && !lost_.exchange(true)) LOGE("Vulkan: the GPU is lost");
     return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
 }
@@ -4957,7 +4962,11 @@ void VulkanBackend::ShowFrame(const xenos::TextureFetch& t) {
     app::Pace();  // the fps cap, here at the host's present as an overlay's limiter: from the title's Swap, each frame's
     // render time on this thread came between, and the frames reached the screen 12.6 to 20.7 ms apart at a cap of 60
     VkResult r = vkQueuePresentKHR(queue_, &pi);
+#ifdef __ANDROID__
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) swap_stale_ = true;
+#else
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) swap_stale_ = true;
+#endif
     if (r == VK_ERROR_DEVICE_LOST && !lost_.exchange(true)) LOGE("Vulkan: present lost the GPU");
     if (shot) {
         vkQueueWaitIdle(queue_);
