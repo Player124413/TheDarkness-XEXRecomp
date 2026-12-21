@@ -90,6 +90,13 @@ object NativeBridge {
         halfResTextures: Boolean,
         asyncShaders: Boolean
     )
+    external fun nativeApplyGameConfig(
+        skipIntro: Boolean,
+        fov: Int,
+        motionBlur: Boolean,
+        aniso: Int,
+        msaa: Int
+    )
     external fun nativeApplyAudioConfig(outputMode: Int, masterVolume: Float, lowLatency: Boolean)
     external fun nativeSurfaceCreated(surface: Surface, width: Int, height: Int)
     external fun nativeSurfaceChanged(width: Int, height: Int)

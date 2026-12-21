@@ -68,7 +68,11 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback, SensorEventLis
                     val ramTot = t[7].toInt()
                     val adpf = if (t[9] > 0.5f) "ADPF" else "STD"
                     hudText.text = if (settings.hudMode == 1) {
-                        String.format("%.0f FPS  ·  %d%%", fps, resPct)
+                        if (fps > 0f && fps < 10f) {
+                            String.format("%.1f FPS  ·  %d%%", fps, resPct)
+                        } else {
+                            String.format("%.0f FPS  ·  %d%%", fps, resPct)
+                        }
                     } else {
                         String.format(
                             "%.1f FPS (1%% low: %.0f)  ·  %.2f ms\nDRS: %d%%  ·  RAM: %d/%d MB  ·  T%d  ·  %s",

@@ -497,6 +497,7 @@ class LauncherActivity : AppCompatActivity() {
         perfControlsContainer.addView(makeSliderRow(getString(R.string.fov), settings.fov, 50, 110, "°") {
             settings.fov = it
             store.save(settings)
+            store.pushToNative(settings)
         })
         perfControlsContainer.addView(makeSwitchRow(getString(R.string.drs_enable), settings.drsEnabled) {
             settings.drsEnabled = it; store.save(settings); store.pushToNative(settings)
@@ -517,10 +518,10 @@ class LauncherActivity : AppCompatActivity() {
             settings.asyncShaders = it; store.save(settings); store.pushToNative(settings)
         })
         perfControlsContainer.addView(makeSwitchRow(getString(R.string.motion_blur), settings.motionBlur) {
-            settings.motionBlur = it; store.save(settings)
+            settings.motionBlur = it; store.save(settings); store.pushToNative(settings)
         })
         perfControlsContainer.addView(makeSwitchRow(getString(R.string.skip_intro), settings.skipIntro) {
-            settings.skipIntro = it; store.save(settings)
+            settings.skipIntro = it; store.save(settings); store.pushToNative(settings)
         })
     }
 

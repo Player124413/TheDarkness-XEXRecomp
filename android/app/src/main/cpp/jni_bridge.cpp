@@ -4,10 +4,13 @@
 #include <android/native_window_jni.h>
 #include <jni.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
 #include "app/app.h"
+#include "core/log.h"
+#include "game/options.h"
 
 namespace android_platform {
 void Initialize(const std::string& files_dir, const std::string& cache_dir, const std::string& native_lib_dir);
@@ -133,7 +136,21 @@ Java_com_thedarkness_recomp_NativeBridge_nativeApplyPerfConfig(
     cfg.async_shaders = async_shaders == JNI_TRUE;
     android_perf::ApplyConfig(cfg);
     app::Get().async_shaders = cfg.async_shaders;
-    app::Get().render_percent = uint32_t(cfg.base_render_percent);
+    app::Get().render_percent = uint32_t(std::clamp(int(cfg.base_render_percent), 40, 100));
+    app::Get().fps_cap = uint32_t(std::max(0, int(target_fps)));
+}
+
+JNIEXPORT void JNICALL
+Java_com_thedarkness_recomp_NativeBridge_nativeApplyGameConfig(
+    JNIEnv*, jclass, jboolean skip_intro, jint fov, jboolean motion_blur, jint aniso, jint msaa) {
+    options::skip_intro = (skip_intro == JNI_TRUE);
+    options::fov = uint32_t(std::clamp(int(fov), 50, 110));
+    options::motion_blur = (motion_blur == JNI_TRUE);
+    app::Get().aniso = uint32_t(std::clamp(int(aniso), 0, 16));
+    app::Get().msaa = uint32_t(std::clamp(int(msaa), 0, 4));
+    LOGR("app: game config skip_intro=%d fov=%u motion_blur=%d aniso=%u msaa=%u",
+         int(options::skip_intro), options::fov, int(options::motion_blur),
+         app::Get().aniso, app::Get().msaa);
 }
 
 JNIEXPORT void JNICALL

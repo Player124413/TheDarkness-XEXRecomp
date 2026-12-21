@@ -88,12 +88,14 @@ void* GameMonitor() { return nullptr; }
 
 std::vector<Mode> Resolutions() { return {Desktop(), {1280, 720}}; }
 
-float RenderScale(uint32_t guest_height) {
-    Mode out = Output();
-    float drs = android_perf::CurrentRenderScalePercent() / 100.0f;
-    float user = std::max(0.35f, float(g_settings.render_percent) / 100.0f);
-    if (!guest_height) return drs * user;
-    return (float(out.height) / float(guest_height)) * drs * user;
+float RenderScale(uint32_t /*guest_height*/) {
+    // Scale directly relative to Xbox 360 native 1280x720 rather than phone panel height
+    // (1080p/1440p panels would otherwise silently render 1.5x-2.0x more pixels than Xbox 360).
+    const auto& cfg = android_perf::Config();
+    float pct = cfg.drs_enabled
+                    ? android_perf::CurrentRenderScalePercent()
+                    : float(g_settings.render_percent);
+    return std::clamp(pct / 100.0f, 0.35f, 1.0f);
 }
 
 uint32_t ResolveLanguage(uint32_t setting) {

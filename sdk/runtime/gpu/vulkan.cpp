@@ -1883,9 +1883,25 @@ bool VulkanBackend::CreateSwapChain() {
     VkSurfaceCapabilitiesKHR caps;
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_, surface_, &caps);
     if (caps.currentExtent.width != UINT32_MAX) {
+#ifdef __ANDROID__
+        // On Android landscape, SurfaceView reports landscape (w, h) via SurfaceChanged.
+        // Using IDENTITY preTransform lets SurfaceFlinger rotate the buffer cleanly instead
+        // of presenting our landscape image sideways by 90/270 degrees. Only override (w, h)
+        // from currentExtent when the surface transform is not rotated 90/270.
+        if (caps.currentTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ||
+            caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR) {
+            w = caps.currentExtent.width;
+            h = caps.currentExtent.height;
+        }
+#else
         w = caps.currentExtent.width;
         h = caps.currentExtent.height;
+#endif
     }
+#ifdef __ANDROID__
+    w = std::clamp(w, caps.minImageExtent.width, caps.maxImageExtent.width);
+    h = std::clamp(h, caps.minImageExtent.height, caps.maxImageExtent.height);
+#endif
     if (!w || !h) return true;
     vsync_ = app::Get().vsync;
     VkSwapchainKHR old = swapchain_;
@@ -1902,7 +1918,16 @@ bool VulkanBackend::CreateSwapChain() {
     ci.imageUsage |= caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     swap_copies_ = caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+#ifdef __ANDROID__
+    ci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+                          ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                          : caps.currentTransform;
+    LOGR("Vulkan: swapchain %ux%u (currentExtent=%ux%u, currentTransform=0x%x, preTransform=0x%x)",
+         w, h, caps.currentExtent.width, caps.currentExtent.height,
+         uint32_t(caps.currentTransform), uint32_t(ci.preTransform));
+#else
     ci.preTransform = caps.currentTransform;
+#endif
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     ci.presentMode = PresentMode(vsync_);
     ci.clipped = VK_TRUE;
@@ -4962,11 +4987,20 @@ void VulkanBackend::Present(const uint32_t front[6]) {
 // a render scale or MSAA setting changed: every target made again
 void VulkanBackend::ApplySettings() {
     float scale = std::min(app::RenderScale(guest_h_), float(max_size_) / float(std::max(guest_w_, guest_h_)));
+#ifdef __ANDROID__
+    // Avoid destroying/recreating all render targets on tiny DRS fluctuations (causes heavy stutter on Adreno/Turnip)
+    if (std::abs(scale - scale_) >= 0.04f) {
+        DropTargets();
+        scale_ = scale;
+        LOGR("Vulkan: render scale %.3f", scale_);
+    }
+#else
     if (scale != scale_) {
         DropTargets();
         scale_ = scale;
         LOGR("Vulkan: render scale %.3f", scale_);
     }
+#endif
     if (app::Get().msaa != msaa_set_) {
         DropTargets();
         msaa_set_ = app::Get().msaa;

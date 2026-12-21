@@ -199,6 +199,13 @@ class SettingsStore(context: Context) {
             s.halfResTextures,
             s.asyncShaders
         )
+        NativeBridge.nativeApplyGameConfig(
+            s.skipIntro,
+            s.fov,
+            s.motionBlur,
+            s.aniso,
+            s.msaa
+        )
         NativeBridge.nativeApplyAudioConfig(s.audioOutputMode, s.masterVolume, s.lowLatencyAudio)
         NativeBridge.nativeSetSensitivity(s.touchLookSens, s.gyroSens, s.invertY, s.haptics)
     }

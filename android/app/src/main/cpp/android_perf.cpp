@@ -321,9 +321,15 @@ void ApplyConfig(const PerfConfig& cfg) {
     g_cfg.drs_min_percent = std::clamp(g_cfg.drs_min_percent, 40, 100);
     g_cfg.drs_max_percent = std::clamp(g_cfg.drs_max_percent, g_cfg.drs_min_percent, 100);
     g_cfg.base_render_percent = std::clamp(g_cfg.base_render_percent, 40, 100);
-    if (!g_cfg.drs_enabled) {
-        g_render_pct.store(float(g_cfg.base_render_percent));
-    }
+    // Always apply user's chosen render scale immediately (including when DRS is enabled)
+    g_render_pct.store(float(g_cfg.base_render_percent));
+    g_drs_over_budget_streak = 0;
+    g_drs_under_budget_streak = 0;
+    g_drs_cooldown = 30;
+    PERF_LOGI("Perf config: fps=%d drs=%d(%d..%d) scale=%d%% pin=%d adpf=%d thermal=%d halfTex=%d async=%d",
+              g_cfg.target_fps, int(g_cfg.drs_enabled), g_cfg.drs_min_percent, g_cfg.drs_max_percent,
+              g_cfg.base_render_percent, int(g_cfg.big_little_pin), int(g_cfg.adpf_enabled),
+              int(g_cfg.thermal_guard), int(g_cfg.half_res_textures), int(g_cfg.async_shaders));
     if (adpf_changed) {
         RebuildAdpfSessionLocked();
     }
@@ -368,6 +374,11 @@ void BeginFrame() {
 void EndFrame() {
     uint64_t now = NowNs();
     uint64_t work_ns = g_frame_start_ns ? (now - g_frame_start_ns) : 0;
+    // Always advance start time cleanly on frame 1 so frame 2+ measures real present-to-present time
+    if (work_ns == 0) {
+        g_frame_start_ns = now;
+        return;
+    }
     float ms = float(double(work_ns) / 1e6);
 
     // Report actual work duration to Android ADPF scheduler so CPU/GPU boost preemptively
@@ -375,54 +386,56 @@ void EndFrame() {
         g_adpf.report_work(g_adpf.session, int64_t(work_ns));
     }
 
-    // Telemetry history
-    g_frame_ms[g_frame_idx] = ms;
-    g_frame_idx = (g_frame_idx + 1) % kFrameHistory;
-    if (g_frame_count < kFrameHistory) g_frame_count++;
+    // Telemetry history (thread-safe for UI thread HUD reads)
+    if (ms > 0.05f && ms < 10000.0f) {
+        std::lock_guard<std::mutex> lock(g_lock);
+        g_frame_ms[g_frame_idx] = ms;
+        g_frame_idx = (g_frame_idx + 1) % kFrameHistory;
+        if (g_frame_count < kFrameHistory) g_frame_count++;
+    }
     g_total_frames.fetch_add(1, std::memory_order_relaxed);
 
     // Dynamic Resolution Scaling (DRS) + Thermal Guard
-    if (g_cfg.drs_enabled && g_cfg.target_fps > 0 && ms > 0.1f && ms < 250.0f) {
+    // Quantized to 5% increments with conservative cooldown to avoid target recreation stutters
+    if (g_cfg.drs_enabled && g_cfg.target_fps > 0 && ms > 0.1f && ms < 500.0f) {
         g_drs_ema_ms = g_drs_ema_ms * 0.85f + ms * 0.15f;
         const float budget_ms = 1000.0f / float(g_cfg.target_fps);
 
-        int max_pct = g_cfg.drs_max_percent;
+        int max_pct = std::min(g_cfg.drs_max_percent, g_cfg.base_render_percent);
         int thermal = g_thermal.load(std::memory_order_relaxed);
         if (g_cfg.thermal_guard) {
-            // Proactively cap resolution before SoC hard-throttles down to 20 FPS
-            if (thermal >= 4) max_pct = std::min(max_pct, 55);      // CRITICAL/EMERGENCY
-            else if (thermal == 3) max_pct = std::min(max_pct, 65); // SEVERE
-            else if (thermal == 2) max_pct = std::min(max_pct, 80); // MODERATE
+            if (thermal >= 4) max_pct = std::min(max_pct, 55);
+            else if (thermal == 3) max_pct = std::min(max_pct, 65);
+            else if (thermal == 2) max_pct = std::min(max_pct, 80);
         }
 
         if (g_drs_cooldown > 0) {
             g_drs_cooldown--;
         } else {
             float cur = g_render_pct.load(std::memory_order_relaxed);
-            if (g_drs_ema_ms > budget_ms * 0.94f) {
+            if (g_drs_ema_ms > budget_ms * 1.05f) {
                 g_drs_over_budget_streak++;
                 g_drs_under_budget_streak = 0;
-                if (g_drs_over_budget_streak >= 3 && cur > float(g_cfg.drs_min_percent)) {
-                    float step = g_drs_ema_ms > budget_ms * 1.25f ? 8.0f : 4.0f;
+                if (g_drs_over_budget_streak >= 15 && cur > float(g_cfg.drs_min_percent)) {
+                    float step = g_drs_ema_ms > budget_ms * 1.5f ? 10.0f : 5.0f;
                     cur = std::max(float(g_cfg.drs_min_percent), cur - step);
                     g_render_pct.store(cur, std::memory_order_relaxed);
-                    g_drs_cooldown = 8;
+                    g_drs_cooldown = 45;
                     g_drs_over_budget_streak = 0;
                 }
-            } else if (g_drs_ema_ms < budget_ms * 0.72f) {
+            } else if (g_drs_ema_ms < budget_ms * 0.65f) {
                 g_drs_under_budget_streak++;
                 g_drs_over_budget_streak = 0;
-                if (g_drs_under_budget_streak >= 20 && cur < float(max_pct)) {
-                    cur = std::min(float(max_pct), cur + 3.0f);
+                if (g_drs_under_budget_streak >= 60 && cur < float(max_pct)) {
+                    cur = std::min(float(max_pct), cur + 5.0f);
                     g_render_pct.store(cur, std::memory_order_relaxed);
-                    g_drs_cooldown = 16;
+                    g_drs_cooldown = 90;
                     g_drs_under_budget_streak = 0;
                 }
             } else {
                 g_drs_over_budget_streak = 0;
                 g_drs_under_budget_streak = 0;
             }
-            // Enforce thermal cap immediately if above
             if (cur > float(max_pct)) {
                 g_render_pct.store(float(max_pct), std::memory_order_relaxed);
             }
@@ -490,8 +503,14 @@ Telemetry GetTelemetry() {
     t.bc_hw_support = g_has_bc;
     t.total_frames = g_total_frames.load(std::memory_order_relaxed);
 
-    if (g_frame_count > 0) {
-        std::vector<float> sorted(g_frame_ms.begin(), g_frame_ms.begin() + g_frame_count);
+    std::vector<float> sorted;
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        if (g_frame_count > 0) {
+            sorted.assign(g_frame_ms.begin(), g_frame_ms.begin() + g_frame_count);
+        }
+    }
+    if (!sorted.empty()) {
         float sum = 0.0f;
         for (float v : sorted) sum += v;
         float avg = sum / float(sorted.size());
