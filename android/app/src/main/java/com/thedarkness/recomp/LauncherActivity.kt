@@ -33,7 +33,80 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var statusBadge: TextView
     private lateinit var devicePill: TextView
     private lateinit var fileCheckText: TextView
+    private lateinit var driverStatusText: TextView
     private lateinit var presetRow: LinearLayout
+
+    private val pickDriverZip = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            importDriverZip(uri)
+        }
+    }
+
+    private fun importDriverZip(uri: Uri) {
+        val statusMsg = TextView(this).apply {
+            text = "Распаковка и проверка ARM64 драйвера..."
+            textSize = 13f
+            setPadding(dp(20), dp(14), dp(20), dp(10))
+        }
+        val bar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            setPadding(dp(20), 0, dp(20), dp(14))
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(statusMsg)
+            addView(bar)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Импорт GPU драйвера")
+            .setView(box)
+            .setCancelable(false)
+            .create()
+        dialog.show()
+
+        Thread {
+            val res = GpuDriverManager.importZip(applicationContext, uri)
+            runOnUiThread {
+                if (dialog.isShowing) dialog.dismiss()
+                when (res) {
+                    is DriverImportResult.Success -> {
+                        settings.customDriverId = res.info.id
+                        store.save(settings)
+                        refreshDriverCard()
+                        promptRestartForDriver("Импортирован драйвер:\n${res.info.name} ${res.info.driverVersion}\n(${res.info.libraryName})\n\nПерезапустить приложение, чтобы применить его сейчас?")
+                    }
+                    is DriverImportResult.Error -> {
+                        AlertDialog.Builder(this)
+                            .setTitle("Ошибка импорта драйвера")
+                            .setMessage(res.message)
+                            .setPositiveButton("OK", null)
+                            .show()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun pushCustomDriverToNative() {
+        val info = GpuDriverManager.getDriverById(this, settings.customDriverId)
+        NativeBridge.nativeSetCustomDriver(info?.dirPath ?: "", info?.libraryName ?: "", settings.gpuTurbo)
+    }
+
+    private fun promptRestartForDriver(message: String) {
+        AlertDialog.Builder(this)
+            .setTitle("GPU драйвер изменён")
+            .setMessage(message)
+            .setPositiveButton("Перезапустить") { _, _ ->
+                val intent = packageManager.getLaunchIntentForPackage(packageName)
+                if (intent != null) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                    startActivity(intent)
+                }
+                kotlin.system.exitProcess(0)
+            }
+            .setNegativeButton("Позже", null)
+            .show()
+    }
 
     private val pickGameFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
         if (uri != null) {
@@ -110,6 +183,8 @@ class LauncherActivity : AppCompatActivity() {
 
         if (NativeBridge.loaded) {
             GameImporter.extractBundledShaders(this)
+            // Must be set BEFORE nativeInit() calls LoadVulkan() / ProbeVulkanCapsOnly()!
+            pushCustomDriverToNative()
             NativeBridge.nativeInit(filesDir.absolutePath, cacheDir.absolutePath, applicationInfo.nativeLibraryDir)
             NativeBridge.nativeScanGameFiles(GameImporter.activeAssetsDir(this).absolutePath)
             store.pushToNative(settings)
@@ -147,8 +222,10 @@ class LauncherActivity : AppCompatActivity() {
             }
         }
 
-        // Left: Game Files + Performance Presets & Optimizer
+        // Left: Game Files + GPU Driver (Turnip/Adreno) + Performance Presets & Optimizer
         leftCol.addView(buildFilesCard())
+        leftCol.addView(spaceV(12))
+        leftCol.addView(buildGpuDriverCard())
         leftCol.addView(spaceV(12))
         leftCol.addView(buildPerfCard())
 
@@ -281,6 +358,105 @@ class LauncherActivity : AppCompatActivity() {
         })
         card.addView(btnRow)
         return card
+    }
+
+    private fun buildGpuDriverCard(): LinearLayout {
+        val card = makeCard(bg = "#131820", border = "#263B54")
+        card.addView(sectionTitle("GPU ДРАЙВЕР (TURNIP / ADRENO)"))
+
+        driverStatusText = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#B8D4F0"))
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        card.addView(driverStatusText)
+
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRow.addView(Button(this).apply {
+            text = "ИМПОРТ .ZIP"
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = roundBg("#1D4E7A", "#3B82C4", 8)
+            setOnClickListener {
+                pickDriverZip.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+            }
+        })
+        btnRow.addView(spaceH(8))
+        btnRow.addView(Button(this).apply {
+            text = "ВЫБРАТЬ / УДАЛИТЬ"
+            textSize = 11.5f
+            setTextColor(Color.WHITE)
+            background = roundBg("#232A38", "#3E4C66", 8)
+            setOnClickListener { showDriverPickerDialog() }
+        })
+        card.addView(btnRow)
+
+        card.addView(spaceV(6))
+        card.addView(makeSwitchRow("GPU Turbo Mode (макс. частоты Adreno)", settings.gpuTurbo) { checked ->
+            settings.gpuTurbo = checked
+            store.save(settings)
+            if (NativeBridge.loaded) pushCustomDriverToNative()
+        })
+
+        refreshDriverCard()
+        return card
+    }
+
+    private fun refreshDriverCard() {
+        if (!::driverStatusText.isInitialized) return
+        val active = GpuDriverManager.getDriverById(this, settings.customDriverId)
+        val count = GpuDriverManager.listDrivers(this).size
+        driverStatusText.text = if (active != null) {
+            val ver = if (active.driverVersion.isNotBlank()) " · ${active.driverVersion}" else ""
+            val meta = listOf(active.vendor, active.libraryName).filter { it.isNotBlank() }.joinToString(" · ")
+            "Активен: ${active.name}$ver\n$meta  (импортировано: $count)"
+        } else {
+            "Активен: Системный драйвер (по умолчанию)\nИмпортировано Turnip/Adreno: $count  ·  Поддерживаются AdrenoTools .zip"
+        }
+    }
+
+    private fun showDriverPickerDialog() {
+        val drivers = GpuDriverManager.listDrivers(this)
+        val labels = mutableListOf("Системный драйвер (по умолчанию)")
+        drivers.forEach { d ->
+            val ver = if (d.driverVersion.isNotBlank()) " (${d.driverVersion})" else ""
+            labels.add("${d.name}$ver\n${d.libraryName}")
+        }
+        val currentIdx = if (settings.customDriverId.isBlank()) {
+            0
+        } else {
+            val idx = drivers.indexOfFirst { it.id == settings.customDriverId }
+            if (idx >= 0) idx + 1 else 0
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("Выбор GPU драйвера")
+            .setSingleChoiceItems(labels.toTypedArray(), currentIdx) { dialog, which ->
+                val newId = if (which == 0) "" else drivers[which - 1].id
+                val changed = newId != settings.customDriverId
+                settings.customDriverId = newId
+                store.save(settings)
+                refreshDriverCard()
+                dialog.dismiss()
+                if (changed) {
+                    val title = if (newId.isEmpty()) "Системный драйвер" else drivers[which - 1].name
+                    promptRestartForDriver("Выбран драйвер: $title\n\nПерезапустить приложение, чтобы применить его сейчас?")
+                }
+            }
+            .setNegativeButton("Закрыть", null)
+
+        if (currentIdx > 0) {
+            val active = drivers[currentIdx - 1]
+            builder.setNeutralButton("Удалить выбранный") { _, _ ->
+                GpuDriverManager.deleteDriver(this, active.id)
+                settings.customDriverId = ""
+                store.save(settings)
+                refreshDriverCard()
+                promptRestartForDriver("Драйвер '${active.name}' удалён. Возврат на системный драйвер.\n\nПерезапустить сейчас?")
+            }
+        }
+        builder.show()
     }
 
     private lateinit var perfCard: LinearLayout
@@ -451,8 +627,10 @@ class LauncherActivity : AppCompatActivity() {
         if (!NativeBridge.loaded) {
             statusBadge.text = "UI PREVIEW"
             fileCheckText.text = "Native library not compiled in this preview."
+            refreshDriverCard()
             return
         }
+        refreshDriverCard()
         NativeBridge.nativeScanGameFiles(GameImporter.activeAssetsDir(this).absolutePath)
         val status = JSONObject(NativeBridge.nativeGetStatusJson())
         val diag = JSONObject(NativeBridge.nativeGetDiagnosticsJson())
@@ -556,6 +734,8 @@ class LauncherActivity : AppCompatActivity() {
                     val d = JSONObject(NativeBridge.nativeGetDiagnosticsJson())
                     val s = JSONObject(NativeBridge.nativeGetStatusJson())
                     append("SoC: ${d.optString("soc")} | GPU: ${d.optString("gpu")} | Vk: ${d.optString("vulkan")}\n")
+                    val drv = GpuDriverManager.getDriverById(this@LauncherActivity, settings.customDriverId)
+                    append("Driver: ${if (drv != null) "${drv.name} (${drv.libraryName})" else "System default"} | Turbo: ${settings.gpuTurbo}\n")
                     append("HW BC: ${d.optBoolean("bcHw")} | PushDesc: ${d.optBoolean("pushDesc")} | ADPF: ${d.optBoolean("adpf")}\n")
                     append("RAM: ${d.optInt("ramUsedMb")}/${d.optInt("ramTotalMb")} MB\n")
                     append("CodeSO: ${s.optString("codeSoPath")} | Shaders: ${s.optLong("shaderBytes")} B\n")

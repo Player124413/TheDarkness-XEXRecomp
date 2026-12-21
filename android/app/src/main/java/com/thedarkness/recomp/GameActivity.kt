@@ -98,6 +98,8 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback, SensorEventLis
         NativeBridge.attachVibrator(this)
 
         if (NativeBridge.loaded) {
+            val info = GpuDriverManager.getDriverById(this, settings.customDriverId)
+            NativeBridge.nativeSetCustomDriver(info?.dirPath ?: "", info?.libraryName ?: "", settings.gpuTurbo)
             settingsStore.pushToNative(settings)
         }
 

@@ -76,6 +76,22 @@ jobs:
             --bodies-out android/app/src/main/cpp/generated_symbols/host_bodies_android.cpp \
             --scan src sdk/runtime
 
+      - name: Cache libadrenotools (Turnip / custom Vulkan drivers)
+        id: cache-adrenotools
+        uses: actions/cache@v4
+        with:
+          path: third_party/libadrenotools
+          key: adrenotools-v1
+
+      - name: Fetch libadrenotools (Turnip / custom Vulkan drivers)
+        if: steps.cache-adrenotools.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p third_party
+          rm -rf third_party/libadrenotools
+          git clone --recursive --depth 1 https://github.com/bylaws/libadrenotools.git third_party/libadrenotools
+          ls -la third_party/libadrenotools/include/adrenotools/
+
       - name: Cache ARM64 LGPL FFmpeg (XMA/WMA decoders)
         id: cache-ffmpeg
         uses: actions/cache@v4

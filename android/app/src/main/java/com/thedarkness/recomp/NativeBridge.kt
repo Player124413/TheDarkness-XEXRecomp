@@ -74,6 +74,7 @@ object NativeBridge {
 
     external fun nativeInit(filesDir: String, cacheDir: String, nativeLibDir: String)
     external fun nativeScanGameFiles(gameDir: String)
+    external fun nativeSetCustomDriver(driverDir: String, libraryName: String, turbo: Boolean)
     external fun nativeGetStatusJson(): String
     external fun nativeReadLogs(): String
     external fun nativeGetDiagnosticsJson(): String

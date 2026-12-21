@@ -12,6 +12,7 @@
 namespace android_platform {
 void Initialize(const std::string& files_dir, const std::string& cache_dir, const std::string& native_lib_dir);
 void ScanGameFiles(const std::string& game_dir);
+void SetCustomVulkanDriver(const std::string& driver_dir, const std::string& library_name, bool turbo);
 std::string StatusJson();
 std::string ReadLogsText();
 void OnSurfaceCreated(ANativeWindow* window, int width, int height);
@@ -91,6 +92,12 @@ Java_com_thedarkness_recomp_NativeBridge_nativeInit(JNIEnv* env, jclass, jstring
 JNIEXPORT void JNICALL
 Java_com_thedarkness_recomp_NativeBridge_nativeScanGameFiles(JNIEnv* env, jclass, jstring game_dir) {
     android_platform::ScanGameFiles(JStr(env, game_dir));
+}
+
+JNIEXPORT void JNICALL
+Java_com_thedarkness_recomp_NativeBridge_nativeSetCustomDriver(
+    JNIEnv* env, jclass, jstring driver_dir, jstring library_name, jboolean turbo) {
+    android_platform::SetCustomVulkanDriver(JStr(env, driver_dir), JStr(env, library_name), turbo == JNI_TRUE);
 }
 
 JNIEXPORT jstring JNICALL

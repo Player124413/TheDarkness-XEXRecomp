@@ -153,6 +153,25 @@ target_compile_definitions(darkness_android PRIVATE
     ANDROID_PORT=1
 )
 
+# Optional libadrenotools for loading Turnip / custom Adreno Vulkan .zip drivers without root
+set(ADRENOTOOLS_DIR "${REPO_ROOT}/third_party/libadrenotools" CACHE PATH "Path to libadrenotools")
+if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a" AND EXISTS "${ADRENOTOOLS_DIR}/CMakeLists.txt")
+    message(STATUS "Enabling libadrenotools custom Vulkan driver loader (Turnip / Adreno)")
+    add_subdirectory("${ADRENOTOOLS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/adrenotools")
+    foreach(_hook_tgt hook_impl main_hook file_redirect_hook gsl_alloc_hook)
+        if(TARGET ${_hook_tgt})
+            target_link_options(${_hook_tgt} PRIVATE -Wl,-z,max-page-size=16384)
+        endif()
+    endforeach()
+    target_link_libraries(darkness_android PRIVATE adrenotools)
+    target_include_directories(darkness_android PRIVATE "${ADRENOTOOLS_DIR}/include")
+    target_compile_definitions(darkness_android PRIVATE HAS_ADRENOTOOLS=1)
+    # Also let vulkan_api.cpp include adrenotools/driver.h
+    set(HAS_ADRENOTOOLS_LIB ON)
+else()
+    set(HAS_ADRENOTOOLS_LIB OFF)
+endif()
+
 # Default visibility is required so libdarkness_code.so resolves ppc_* helpers and strong sub_* overrides.
 target_compile_options(darkness_android PRIVATE
     ${ARCH_FLAGS}

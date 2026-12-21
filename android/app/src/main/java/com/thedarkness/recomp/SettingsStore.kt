@@ -42,6 +42,8 @@ data class AppSettings(
     var lowLatencyAudio: Boolean = true,
     // System Link
     var joinIp: String = "",
+    var customDriverId: String = "",
+    var gpuTurbo: Boolean = false,
     // Imported game folder path / URI
     var gameDirUri: String = ""
 )
@@ -79,6 +81,8 @@ class SettingsStore(context: Context) {
         masterVolume = prefs.getFloat("masterVolume", 1.0f),
         lowLatencyAudio = prefs.getBoolean("lowLatencyAudio", true),
         joinIp = prefs.getString("joinIp", "") ?: "",
+        customDriverId = prefs.getString("customDriverId", "") ?: "",
+        gpuTurbo = prefs.getBoolean("gpuTurbo", false),
         gameDirUri = prefs.getString("gameDirUri", "") ?: ""
     )
 
@@ -112,6 +116,8 @@ class SettingsStore(context: Context) {
             .putFloat("masterVolume", s.masterVolume)
             .putBoolean("lowLatencyAudio", s.lowLatencyAudio)
             .putString("joinIp", s.joinIp)
+            .putString("customDriverId", s.customDriverId)
+            .putBoolean("gpuTurbo", s.gpuTurbo)
             .putString("gameDirUri", s.gameDirUri)
             .apply()
     }

@@ -44,6 +44,12 @@
 #endif
 #include "core/diag.h"
 #include "core/log.h"
+#ifdef __ANDROID__
+namespace android_perf {
+void BeginFrame();
+void EndFrame();
+}  // namespace android_perf
+#endif
 #include "kernel/memory.h"
 
 namespace gpu {
@@ -3264,7 +3270,10 @@ VkPipeline VulkanBackend::EnsurePass(Pass p, VkFormat format, uint32_t samples) 
     };
     VkShaderModule vs = module(defs + "#define vs main\n" + kPassHlsl, L"vs_6_0");
     VkShaderModule ps = module(defs + "#define " + kEntries[size_t(p)] + " main\n" + kPassHlsl, L"ps_6_0");
-    if (!vs || !ps) return VK_NULL_HANDLE;
+    if (!vs || !ps) {
+        LOGE("Vulkan: EnsurePass(%s) missing shader module (vs=%p ps=%p)", kEntries[size_t(p)], (void*)vs, (void*)ps);
+        return VK_NULL_HANDLE;
+    }
     VkPipelineShaderStageCreateInfo stages[2] = {
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main"},
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ps, "main"}};
@@ -4858,14 +4867,24 @@ void VulkanBackend::ShowFrame(const xenos::TextureFetch& t) {
     bb.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     ClearSwapImage(bb);
     auto resolved = resolved_.find(ResolvedKey(t.base, 0));
+    static int s_show_diag = 0;
+    const bool log_show = s_show_diag < 3;
+    const char* src_kind = "none";
     if (resolved != resolved_.end() && resolved->second.img.image) {
         Resolved& r = resolved->second;
         uint32_t w = uint32_t(std::ceil(r.width * r.scale));
         uint32_t h = uint32_t(std::ceil(r.height * r.scale));
         Transition(r.img, kReadOnly);
         BlitToSwap(View(r.img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), w, h, index);
+        src_kind = "resolved";
     } else if (Texture* tex = EnsureTexture(t)) {
         BlitToSwap(View(tex->img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), t.width, t.height, index);
+        src_kind = "texture";
+    }
+    if (log_show) {
+        ++s_show_diag;
+        LOGR("Vulkan: ShowFrame #%d src=%s front_base=0x%X size=%ux%u swap=%ux%u fmt=%u",
+             s_show_diag, src_kind, t.base, t.width, t.height, bb.w, bb.h, uint32_t(swap_format_));
     }
     // a screenshot is copied out with the frame and read once the queue has run it
     bool shot = g_screenshot.exchange(false) && swap_copies_ &&
@@ -4923,6 +4942,10 @@ void VulkanBackend::Present(const uint32_t front[6]) {
     if (texturedumper::Update()) ReleasePackTextures();
 
     fps_frames_++;
+#ifdef __ANDROID__
+    android_perf::EndFrame();
+    android_perf::BeginFrame();
+#endif
     auto now = std::chrono::steady_clock::now();
     double secs = std::chrono::duration<double>(now - fps_start_).count();
     if (secs >= 0.5) {

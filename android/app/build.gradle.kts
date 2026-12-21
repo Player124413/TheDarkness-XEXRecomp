@@ -64,7 +64,8 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false  // Android 15 16 KB uncompressed aligned libs
+            // Required by libadrenotools so hook libs (libmain_hook.so etc.) are extracted into nativeLibraryDir
+            useLegacyPackaging = true
         }
     }
 }

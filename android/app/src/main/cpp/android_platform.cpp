@@ -246,6 +246,10 @@ namespace {
 
 std::mutex g_state_lock;
 Status g_status;
+std::string g_cache_dir;
+std::string g_custom_driver_dir;
+std::string g_custom_driver_lib;
+bool g_custom_driver_turbo = false;
 ANativeWindow* g_window = nullptr;
 std::atomic<uint32_t> g_surface_w{1280};
 std::atomic<uint32_t> g_surface_h{720};
@@ -604,12 +608,51 @@ void Initialize(const std::string& files_dir, const std::string& cache_dir, cons
         g_status.data_dir = files_dir;
         g_status.game_dir = files_dir + "/assets";
         g_status.native_lib_dir = native_lib_dir;
+        g_cache_dir = cache_dir;
     }
     logx::Init(files_dir + "/logs", "DarknessAndroid", false);
     android_perf::Init();
     ProbeVulkanCapsOnly();
     LOGR("Initialized Android platform: files='%s', cache='%s', nativeLibs='%s'",
          files_dir.c_str(), cache_dir.c_str(), native_lib_dir.c_str());
+}
+
+void SetCustomVulkanDriver(const std::string& driver_dir, const std::string& library_name, bool turbo) {
+    std::lock_guard<std::mutex> lock(g_state_lock);
+    g_custom_driver_dir = driver_dir;
+    g_custom_driver_lib = library_name;
+    g_custom_driver_turbo = turbo;
+    if (!driver_dir.empty() && !library_name.empty()) {
+        LOGR("Custom Vulkan driver configured: dir='%s', lib='%s', turbo=%d",
+             driver_dir.c_str(), library_name.c_str(), turbo ? 1 : 0);
+    } else {
+        LOGR("Vulkan driver configured: System default (turbo=%d)", turbo ? 1 : 0);
+    }
+}
+
+std::string CustomVulkanDriverDir() {
+    std::lock_guard<std::mutex> lock(g_state_lock);
+    return g_custom_driver_dir;
+}
+
+std::string CustomVulkanDriverLib() {
+    std::lock_guard<std::mutex> lock(g_state_lock);
+    return g_custom_driver_lib;
+}
+
+bool CustomVulkanDriverTurbo() {
+    std::lock_guard<std::mutex> lock(g_state_lock);
+    return g_custom_driver_turbo;
+}
+
+std::string NativeLibDir() {
+    std::lock_guard<std::mutex> lock(g_state_lock);
+    return g_status.native_lib_dir;
+}
+
+std::string CacheDir() {
+    std::lock_guard<std::mutex> lock(g_state_lock);
+    return g_cache_dir;
 }
 
 void ScanGameFiles(const std::string& game_dir) {

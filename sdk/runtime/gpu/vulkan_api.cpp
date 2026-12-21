@@ -8,8 +8,20 @@
 
 #include "app/app.h"
 #include "core/diag.h"
+#include "core/log.h"
 #ifndef _WIN32
 #include <dlfcn.h>
+#endif
+#if defined(__ANDROID__) && defined(HAS_ADRENOTOOLS)
+#include <adrenotools/driver.h>
+#include <string>
+namespace android_platform {
+std::string CustomVulkanDriverDir();
+std::string CustomVulkanDriverLib();
+bool CustomVulkanDriverTurbo();
+std::string NativeLibDir();
+std::string CacheDir();
+}  // namespace android_platform
 #endif
 
 namespace gpu {
@@ -45,8 +57,51 @@ bool LoadVulkan() {
     if (!dll) return false;
     auto proc = reinterpret_cast<void*>(GetProcAddress(dll, "vkGetInstanceProcAddr"));
 #else
-    static void* dll = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-    if (!dll) dll = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    static void* dll = nullptr;
+    if (!dll) {
+#if defined(__ANDROID__) && defined(HAS_ADRENOTOOLS)
+        std::string drv_dir = android_platform::CustomVulkanDriverDir();
+        std::string drv_lib = android_platform::CustomVulkanDriverLib();
+        bool turbo = android_platform::CustomVulkanDriverTurbo();
+        if (!drv_dir.empty() && !drv_lib.empty()) {
+            std::string hook_dir = android_platform::NativeLibDir();
+            std::string tmp_dir = android_platform::CacheDir();
+            if (drv_dir.back() != '/') drv_dir.push_back('/');
+            if (!hook_dir.empty() && hook_dir.back() != '/') hook_dir.push_back('/');
+            if (!tmp_dir.empty() && tmp_dir.back() != '/') tmp_dir.push_back('/');
+            LOGR("gpu(driver): loading custom Vulkan driver '%s' from '%s' (hooks='%s', turbo=%d)",
+                 drv_lib.c_str(), drv_dir.c_str(), hook_dir.c_str(), turbo ? 1 : 0);
+            dll = adrenotools_open_libvulkan(
+                RTLD_NOW | RTLD_LOCAL,
+                ADRENOTOOLS_DRIVER_CUSTOM,
+                tmp_dir.empty() ? nullptr : tmp_dir.c_str(),
+                hook_dir.c_str(),
+                drv_dir.c_str(),
+                drv_lib.c_str(),
+                nullptr,
+                nullptr);
+            if (dll) {
+                LOGR("gpu(driver): custom Vulkan driver '%s' loaded successfully", drv_lib.c_str());
+                if (turbo) {
+                    adrenotools_set_turbo(true);
+                    LOGR("gpu(driver): Adreno turbo clocks enabled");
+                }
+            } else {
+                const char* err = dlerror();
+                LOGE("gpu(driver): failed to load custom driver '%s': %s — falling back to system libvulkan.so",
+                     drv_lib.c_str(), err ? err : "unknown error");
+            }
+        } else if (turbo) {
+            adrenotools_set_turbo(true);
+            LOGR("gpu(driver): Adreno turbo clocks enabled on system driver");
+        }
+#endif
+        if (!dll) {
+            dll = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+            if (!dll) dll = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+            if (dll) LOGR("gpu(driver): loaded system libvulkan.so");
+        }
+    }
     if (!dll) return false;
     auto proc = dlsym(dll, "vkGetInstanceProcAddr");
 #endif
