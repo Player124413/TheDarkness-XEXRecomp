@@ -772,6 +772,13 @@ struct Perf {
     uint32_t shaders = 0;
     uint32_t pipelines = 0;
     uint32_t sets = 0;
+#ifdef __ANDROID__
+    uint32_t skip_vs = 0;
+    uint32_t skip_ps = 0;
+    uint32_t skip_pipe = 0;
+    uint32_t src_none = 0;
+    uint32_t lanes_batches = 0;
+#endif
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 };
 Perf g_perf;
@@ -787,10 +794,18 @@ void LogPerf() {
 #endif
     double n = p.frames;
     constexpr double kMb = 1048576.0;
+#ifdef __ANDROID__
+    LOGR("perf: %.1f fps, %.2f ms/frame | per frame %.0f draws, %.1f resolves, %.1f clears, %.1f texture uploads "
+         "%.2f MB, %.2f MB uploaded, %.0f descriptor sets | %u shaders, %u pipelines made | skip vs=%u ps=%u pipe=%u src_none=%u batches=%u",
+         n / secs, secs * 1000 / n, p.draws / n, p.resolves / n, p.clears / n, p.tex_uploads / n,
+         p.tex_bytes / n / kMb, p.upload_bytes / n / kMb, p.sets / n, p.shaders, p.pipelines,
+         p.skip_vs, p.skip_ps, p.skip_pipe, p.src_none, p.lanes_batches);
+#else
     LOGR("perf: %.1f fps, %.2f ms/frame | per frame %.0f draws, %.1f resolves, %.1f clears, %.1f texture uploads "
          "%.2f MB, %.2f MB uploaded, %.0f descriptor sets | %u shaders, %u pipelines made",
          n / secs, secs * 1000 / n, p.draws / n, p.resolves / n, p.clears / n, p.tex_uploads / n,
          p.tex_bytes / n / kMb, p.upload_bytes / n / kMb, p.sets / n, p.shaders, p.pipelines);
+#endif
     p = Perf{};
 }
 
@@ -2615,11 +2630,33 @@ VkRenderPass VulkanBackend::EnsureCompatRenderPass(const VkFormat colors[kColorS
     sub.pColorAttachments = color_count ? crefs : nullptr;
     sub.pDepthStencilAttachment = has_depth ? &dref : nullptr;
 
+    VkPipelineStageFlags rw_stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                     VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    VkAccessFlags rw_access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    VkSubpassDependency deps[2] = {};
+    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    deps[0].dstSubpass = 0;
+    deps[0].srcStageMask = rw_stages;
+    deps[0].dstStageMask = rw_stages;
+    deps[0].srcAccessMask = rw_access;
+    deps[0].dstAccessMask = rw_access;
+    deps[1].srcSubpass = 0;
+    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps[1].srcStageMask = rw_stages;
+    deps[1].dstStageMask = rw_stages;
+    deps[1].srcAccessMask = rw_access;
+    deps[1].dstAccessMask = rw_access;
+
     VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     rpci.attachmentCount = att_count;
     rpci.pAttachments = att_count ? atts : nullptr;
     rpci.subpassCount = 1;
     rpci.pSubpasses = &sub;
+    rpci.dependencyCount = 2;
+    rpci.pDependencies = deps;
     VkRenderPass rp = VK_NULL_HANDLE;
     if (vkCreateRenderPass(device_, &rpci, nullptr, &rp) != VK_SUCCESS) {
         LOGE("Vulkan: vkCreateRenderPass compat failed");
@@ -4407,6 +4444,9 @@ void VulkanBackend::DrawBatch(size_t count, const DrawSource& get, const DrawFin
     }
     static bool logged = false;
     if (!std::exchange(logged, true)) LOGR("Vulkan: draws recorded on up to %zu lanes", lanes_.size());
+#ifdef __ANDROID__
+    g_perf.lanes_batches++;
+#endif
     batch_.resize(count);
     prepared_.resize(count);
     // textures, resolves and targets may have changed since the last batch
@@ -4458,7 +4498,13 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     Variant* vs = EnsureVariant(s.vs, vs_opt);
     // no pixel shader: a depth only draw
     Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;
-    if (!vs || (s.ps && !ps) || (!vs->info.fetches.empty() && !a.streams)) return;
+    if (!vs || (s.ps && !ps) || (!vs->info.fetches.empty() && !a.streams)) {
+#ifdef __ANDROID__
+        if (!vs) g_perf.skip_vs++;
+        if (s.ps && !ps) g_perf.skip_ps++;
+#endif
+        return;
+    }
     static const ShaderInfo kNoPixelShader;
     const ShaderInfo& ps_info = ps ? ps->info : kNoPixelShader;
 
@@ -4516,7 +4562,12 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     pk.wireframe = wireframe_ && Bits(k.su_mode, 3, 2) && Bits(k.su_mode, 5, 3) == 1;
     bool strip = topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
     VkPipeline pipeline = EnsurePipeline(pk, k, strip && Bits(s.Reg(kPaSuScModeCntl), 21, 1), topo);
-    if (!pipeline) return;
+    if (!pipeline) {
+#ifdef __ANDROID__
+        g_perf.skip_pipe++;
+#endif
+        return;
+    }
     g_perf.draws++;
 
     VkCommandBuffer cmd = Cmd();
@@ -4947,6 +4998,11 @@ void VulkanBackend::ShowFrame(const xenos::TextureFetch& t) {
         BlitToSwap(View(tex->img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), t.width, t.height, index);
         src_kind = "texture";
     }
+#ifdef __ANDROID__
+    else {
+        g_perf.src_none++;
+    }
+#endif
     if (s_show_diag < 3 || std::strcmp(src_kind, s_last_src) != 0) {
         ++s_show_diag;
         s_last_src = src_kind;
