@@ -16,10 +16,88 @@ import argparse
 import concurrent.futures
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
+
+
+def collect_hle_overrides(repo_root: Path, cfg_path: Path, host_so: Path | None, clang: Path) -> set[int]:
+    """Collect guest VAs that have strong HLE/game overrides in libdarkness_android.so.
+
+    On Android Bionic, ELF dynamic symbol lookup searches the defining .so first and treats
+    STB_WEAK and STB_GLOBAL equally — so libdarkness_code.so's own PPC_WEAK_FUNC(sub_X, __imp__sub_X)
+    shadows libdarkness_android.so's strong HLE override sub_X unless we strip the weak wrapper
+    and let sub_X resolve as an undefined import via DT_NEEDED: libdarkness_android.so.
+    """
+    vas: set[int] = set()
+    syms: dict[str, int] = {}
+    if cfg_path.is_file():
+        cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        for k, v in cfg.get("symbols", {}).items():
+            if v:
+                syms[k] = int(v)
+
+    pat_hle = re.compile(r"\b(?:HLE_FUNC|PPC_FUNC\s*\(\s*GUEST)\s*\(\s*(\w+)\s*\)")
+    runtime_dir = repo_root / "sdk" / "runtime"
+    if runtime_dir.is_dir():
+        for p in runtime_dir.rglob("*.cpp"):
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            for m in pat_hle.finditer(txt):
+                va = syms.get(m.group(1), 0)
+                if va:
+                    vas.add(va)
+
+    pat_sub = re.compile(r"\bPPC_(?:UNOPTIMISED_)?FUNC\s*\(\s*sub_([0-9A-Fa-f]{8})\s*\)")
+    for root in (repo_root / "src", runtime_dir):
+        if not root.is_dir():
+            continue
+        for p in root.rglob("*.cpp"):
+            if p.name == "menu.cpp":  # desktop ImGui menu excluded from Android CMakeLists.txt
+                continue
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            for m in pat_sub.finditer(txt):
+                vas.add(int(m.group(1), 16))
+
+    if host_so and host_so.is_file():
+        nm = clang.parent / "llvm-nm"
+        if nm.exists():
+            out = subprocess.run([str(nm), "-D", "--defined-only", str(host_so)], capture_output=True, text=True)
+            for line in out.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 3 and parts[1] == "T" and re.fullmatch(r"sub_[0-9A-Fa-f]{8}", parts[2]):
+                    vas.add(int(parts[2][4:], 16))
+    return vas
+
+
+def strip_overridden_weaks(src: Path, dst_dir: Path, override_vas: set[int]) -> tuple[Path, int]:
+    """Return a copy of src with PPC_WEAK_FUNC(sub_X, ...) removed for overridden VAs."""
+    if not override_vas:
+        return src, 0
+    txt = src.read_text(encoding="utf-8", errors="ignore")
+    if "PPC_WEAK_FUNC(" not in txt and "PPC_TRACED_FUNC(" not in txt:
+        return src, 0
+    pat = re.compile(r"^[ \t]*PPC_(?:WEAK|TRACED)_FUNC\s*\(\s*sub_([0-9A-Fa-f]{8})\s*,[^\n]*\n?", re.MULTILINE)
+    removed = 0
+
+    def repl(m: re.Match[str]) -> str:
+        nonlocal removed
+        va = int(m.group(1), 16)
+        if va in override_vas:
+            removed += 1
+            return f"/* Android HLE override imported from libdarkness_android.so: sub_{va:08X} */\n"
+        return m.group(0)
+
+    new_txt = pat.sub(repl, txt)
+    if removed == 0:
+        return src, 0
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / src.name
+    if not dst.exists() or dst.read_text(encoding="utf-8") != new_txt:
+        dst.write_text(new_txt, encoding="utf-8")
+    return dst, removed
 
 
 def find_clang(ndk: Path, api: int) -> Path:
@@ -53,12 +131,15 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=Path("out/android/libdarkness_code.so"), help="Output .so path")
     parser.add_argument("--jobs", type=int, default=max(1, os.cpu_count() or 4), help="Parallel compile workers")
     parser.add_argument("--opt", choices=["O1", "O2", "O3"], default="O2", help="Optimization level")
+    parser.add_argument("--config", type=Path, default=None, help="Path to config/game.toml (defaults to repo config/game.toml)")
+    parser.add_argument("--host-so", type=Path, default=None, help="Optional built libdarkness_android.so to discover strong sub_* overrides")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parents[2]
     runtime_dir = repo_root / "sdk" / "runtime"
     compat_dir = repo_root / "sdk" / "harness" / "compat"
     gen_dir = args.gen.resolve()
+    cfg_path = (args.config.resolve() if args.config else repo_root / "config" / "game.toml")
 
     if not (gen_dir / "ppc_func_mapping.cpp").exists():
         print(f"ERROR: {gen_dir}/ppc_func_mapping.cpp not found. Run xex_recomp on your default.xex first.", file=sys.stderr)
@@ -71,8 +152,12 @@ def main() -> int:
 
     sources = sorted(gen_dir.glob("ppc_recomp.*.cpp")) + [gen_dir / "ppc_func_mapping.cpp"]
     obj_dir = args.out.resolve().parent / "obj_arm64"
+    patched_dir = obj_dir / "patched_gen"
     obj_dir.mkdir(parents=True, exist_ok=True)
     args.out.resolve().parent.mkdir(parents=True, exist_ok=True)
+
+    override_vas = collect_hle_overrides(repo_root, cfg_path, args.host_so, clang)
+    print(f"Android ELF HLE interposition: {len(override_vas)} strong host overrides discovered (stripping weak stubs in libdarkness_code.so)")
 
     # Strict PowerPC FP rounding semantics (no FMA contraction, no errno) + ARMv8-A SIMD
     flags = [
@@ -92,11 +177,15 @@ def main() -> int:
 
     jobs: list[tuple[Path, Path, Path, list[str]]] = []
     objs: list[Path] = []
+    total_stripped = 0
     for src in sources:
+        compile_src, n_stripped = strip_overridden_weaks(src, patched_dir, override_vas)
+        total_stripped += n_stripped
         obj = obj_dir / f"{src.stem}.o"
         objs.append(obj)
-        if not obj.exists() or obj.stat().st_mtime < src.stat().st_mtime:
-            jobs.append((clang, src, obj, flags))
+        if not obj.exists() or obj.stat().st_mtime < compile_src.stat().st_mtime:
+            jobs.append((clang, compile_src, obj, flags))
+    print(f"  Stripped {total_stripped} PPC_WEAK_FUNC definitions so libdarkness_android.so HLE overrides win on Bionic")
 
     print(f"Compiling {len(jobs)}/{len(sources)} partitions for arm64-v8a using {args.jobs} jobs ({args.opt})...")
     failed = 0

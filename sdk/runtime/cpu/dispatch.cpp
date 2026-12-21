@@ -260,12 +260,14 @@ void Init() {
     g_table.assign((g_hi - g_lo) / 4, nullptr);
     g_body_table.assign((g_hi - g_lo) / 4, nullptr);
     size_t n = 0;
+    size_t overridden = 0;
     for (const PPCFuncMapping* m = g_mappings; m->host; m++, n++) {
         if (InCode(m->guest)) {
             size_t slot = (m->guest - g_lo) / 4;
             g_table[slot] = m->host;
             g_body_table[slot] = m->body;
         }
+        if (m->host != m->body) overridden++;
 #ifdef _WIN32
         // the recompiler stored and reloaded around calls to it by what the body touches
         if (g_exact[n] && m->host != m->body) {
@@ -274,7 +276,7 @@ void Init() {
         }
 #endif
     }
-    LOGR("dispatch: %zu functions over %08X..%08X", n, g_lo, g_hi);
+    LOGR("dispatch: %zu functions over %08X..%08X (%zu overridden by host)", n, g_lo, g_hi, overridden);
     BindImports();
 }
 

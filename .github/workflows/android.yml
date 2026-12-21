@@ -271,6 +271,20 @@ jobs:
           else
             echo "ALL ppc_*/sub_*/__imp__* symbols in libdarkness_code.so are exported by libdarkness_android.so!"
           fi
+          echo "=== Verifying critical D3D HLE overrides are NOT shadowed by libdarkness_code.so ==="
+          for SYM in sub_8285D7B0 sub_8285D468 sub_8285DEB8 sub_82867620; do
+            CODE_DEF=$("$NM" -D --defined-only "$CODE_SO" | awk -v s="$SYM" '$3 == s {print $2}' || true)
+            HOST_DEF=$("$NM" -D --defined-only "$HOST_SO" | awk -v s="$SYM" '$3 == s {print $2}' || true)
+            echo "  $SYM: code=${CODE_DEF:-UNDEF(import)} host=${HOST_DEF:-MISSING}"
+            if [ -n "$CODE_DEF" ]; then
+              echo "::error title=ShadowedHLE::$SYM is still defined ($CODE_DEF) in libdarkness_code.so and will shadow libdarkness_android.so!"
+              exit 1
+            fi
+            if [ "$HOST_DEF" != "T" ]; then
+              echo "::error title=MissingHLE::$SYM is not a strong T export ($HOST_DEF) in libdarkness_android.so!"
+              exit 1
+            fi
+          done
 
       - name: Upload standalone libdarkness_code.so (if built)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.default_xex_url != '' }}
